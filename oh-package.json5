@@ -2,7 +2,6 @@
   "modelVersion": "5.0.1",
   "description": "Please describe the basic information.",
   "dependencies": {
-    "class-transformer": "^0.5.1",
     "module_filter_list": "file:./3rdparty/module_filter_list"
   },
   "devDependencies": {
