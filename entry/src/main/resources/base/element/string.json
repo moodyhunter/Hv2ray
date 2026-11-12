@@ -129,6 +129,10 @@
       "value": "Decoded Content"
     },
     {
+      "name": "cfg_messages",
+      "value": "Import Notes"
+    },
+    {
       "name": "wg_note",
       "value": "Feeds the \"wg-outbound\" generated for every VPN session, effective on next start."
     },

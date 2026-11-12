@@ -1,22 +1,31 @@
 import { http } from "@kit.NetworkKit";
 import Logger from "../utils/Logging";
-import { IShareLinkImporter, IShareLinkImporterResult } from "../core/sharelink/ShareLinkIO";
-import { VMessShareLinkImporter } from "../core/sharelink/VMess";
-import { Utils } from "../utils/Common";
-import { ConfigManager } from "../core/config/ConfigManager";
-import { ConfigRoot } from "../core/config/Config";
+import { decodeBase64, decodeShareLink } from "../core/sharelink/ShareLinkSupport";
+import { ConfigManager, IImportedConnection } from "../core/config/ConfigManager";
+import { ConfigRoot, Outbound } from "../core/config/Config";
 
 const TAG = 'Pages/Configuration';
 
-const SHARE_LINK_IMPORTERS: IShareLinkImporter[] = [
-    new VMessShareLinkImporter()
-];
+// 一条内核配置 = 主出站 + 本工程自己的默认路由骨架（inbounds/router 由 Generation 在启动时补全）。
+function configRootOf(outbound: Outbound): ConfigRoot {
+    return {
+        inbounds: [],
+        outbounds: [outbound],
+        router: {
+            domainStrategy: 'IpIfNonMatch',
+            rule: []
+        }
+    };
+}
 
 @ComponentV2
 export struct Configurations {
     @Local private subscriptionLink: string = 'http://127.0.0.1:8000/sub.txt';
     @Local private subscriptionContent: string[] = [];
     @Local private decoded: string[] = [];
+    // 解析失败的原因与"字段被折叠/丢弃"的说明：这些信息必须能让用户看到，
+    // 只写日志等于没说（解析器已经把 notes 结构化交回来了）。
+    @Local private messages: string[] = [];
     @Local private useProxy: boolean = false;
 
     aboutToAppear(): void {
@@ -34,47 +43,78 @@ export struct Configurations {
                 // }
             };
             let response = await req.request(this.subscriptionLink, options);
-            const decoded = Utils.base64Decode(response.result as string);
-            this.subscriptionContent = decoded.split('\n');
+            // 对照 Qv2ray 的 SimpleBase64Decoder：正文里已经有 "://" 就按纯文本逐行拆，
+            // 否则先做 base64（含 base64url 与缺 padding）解码。无条件解码会把明文列表解成乱码。
+            const body = (response.result as string).trim();
+            const content = body.includes('://') ? body : (decodeBase64(body) ?? body);
+            this.subscriptionContent = content.split('\n');
+            this.messages = [];
         } catch (e) {
             Logger.Error(TAG, `error: ${JSON.stringify(e)}`);
+            this.messages = [`订阅拉取失败：${JSON.stringify(e)}`];
         }
     }
 
     private async decode(): Promise<void> {
-        for (const line of this.subscriptionContent) {
-            const item = this.decodeOne(line);
-            if (item) {
-                this.decoded.push(JSON.stringify(item));
+        this.decoded = [];
+        this.messages = [];
 
-                let configRoot: ConfigRoot = {
-                    inbounds: [],
-                    outbounds: [
-                        item.outbound
-                    ],
-                    router: {
-                        domainStrategy: 'IpIfNonMatch',
-                        rule: []
+        // 普通链接进"Subscription"组；带 groupName 的（ssd:// 机场包）各自开一个组。
+        const plain: IImportedConnection[] = [];
+        const byGroup: Map<string, IImportedConnection[]> = new Map();
+
+        for (const rawLine of this.subscriptionContent) {
+            // 对照 Qv2ray 的批量导入：跳过空行与注释行，并提醒"订阅链接当成分享链接"这个常见错误。
+            const line = rawLine.trim();
+            if (line.length === 0 || line.startsWith('#') || line.startsWith('//')) {
+                continue;
+            }
+            if (line.startsWith('https://')) {
+                this.messages.push('跳过一行：它看起来是订阅地址，不是分享链接');
+                continue;
+            }
+
+            const result = decodeShareLink(line);
+            if (!result.ok) {
+                this.messages.push(`跳过一行：${result.reason}`);
+                continue;
+            }
+            for (const note of result.notes) {
+                this.messages.push(`已导入，但有说明：${note}`);
+            }
+
+            for (const connection of result.connections) {
+                const entry: IImportedConnection = { name: connection.name, content: configRootOf(connection.outbound) };
+                if (result.groupName.length > 0) {
+                    const bucket = byGroup.get(result.groupName);
+                    if (bucket === undefined) {
+                        byGroup.set(result.groupName, [entry]);
+                    } else {
+                        bucket.push(entry);
                     }
-                };
-                // 逐条 await：并发的 addConnectionToGroup 会对同一个 groups.json 交错写入。
-                await ConfigManager.addConnectionToGroup(item.name, 'subscription', configRoot)
-            }
-        }
-    }
-
-    private decodeOne(uri: string): IShareLinkImporterResult | undefined {
-        for (let importer of SHARE_LINK_IMPORTERS) {
-            if (importer.matcher(uri)) {
-                const imported = importer.decode(uri);
-                if (imported) {
-                    return imported;
+                } else {
+                    plain.push(entry);
                 }
+                this.decoded.push(JSON.stringify({ name: connection.name, outbound: connection.outbound }));
             }
         }
 
-        Logger.Error(TAG, `failed to import ${uri}`);
-        return undefined;
+        // 一次导入而不是逐条写：逐条会把同一个 groups.json 重写 N 次，而且重复点按就重复入库。
+        if (plain.length > 0) {
+            const summary = await ConfigManager.importConnections(plain, 'subscription');
+            this.messages.push(`导入完成：新增 ${summary.created}，更新 ${summary.updated}`);
+        }
+        byGroup.forEach((entries: IImportedConnection[], groupName: string): void => {
+            void (async (): Promise<void> => {
+                const groupId = await ConfigManager.createGroup(groupName);
+                if (groupId.length === 0) {
+                    this.messages.push(`建组失败：${groupName}`);
+                    return;
+                }
+                const summary = await ConfigManager.importConnections(entries, groupId);
+                this.messages.push(`分组 ${groupName}：新增 ${summary.created}，更新 ${summary.updated}`);
+            })();
+        });
     }
 
     @Builder
@@ -84,6 +124,29 @@ export struct Configurations {
                 .select(this.useProxy!!)
             Text($r('app.string.cfg_use_proxy'))
         }
+    }
+
+    @Builder
+    messageList() {
+        Column({ space: 8 }) {
+            Text($r('app.string.cfg_messages'))
+            List({ space: 8 }) {
+                ForEach(this.messages, (message: string) => {
+                    ListItem() {
+                        Text(message)
+                            .maxLines(3)
+                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                            .wordBreak(WordBreak.BREAK_ALL)
+                    }
+                    .border({ color: Color.Orange, width: 1 })
+                    .backgroundColor($r('sys.color.gray_03'))
+                }, (item: string, index: number): string => `${index}_${item}`)
+            }
+            .width('100%')
+            .layoutWeight(1)
+            .backgroundColor($r('sys.color.gray_02'))
+        }
+        .width('100%')
     }
 
     build() {
@@ -140,7 +203,6 @@ export struct Configurations {
             Button($r('app.string.cfg_btn_decode'))
                 .margin(16)
                 .onClick(async () => {
-                    this.decoded = [];
                     await this.decode();
                 })
 
@@ -161,6 +223,13 @@ export struct Configurations {
                 .width('100%')
                 .layoutWeight(1)
                 .backgroundColor($r('sys.color.gray_02'))
+            }
+            .layoutWeight(1)
+            .width('100%')
+
+            // 失败原因与"字段被折叠"的说明：没有这一段，导入就是"要么全成要么静默失败"
+            Column() {
+                this.messageList();
             }
             .layoutWeight(1)
             .width('100%')

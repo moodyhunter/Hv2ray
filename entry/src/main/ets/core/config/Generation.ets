@@ -1,4 +1,15 @@
 import { CIDRObject, ConfigRoot, GeoIP, Inbound, JsonValue, Outbound } from "./Config";
+import {
+    API_INBOUND_TAG,
+    API_OUTBOUND_TAG,
+    DIRECT_OUTBOUND_TAG,
+    GEOIP_PATH,
+    GEOSITE_PATH,
+    HTTP_INBOUND_TAG,
+    STATS_PORT,
+    TUN_INBOUND_TAG,
+    WG_OUTBOUND_TAG,
+} from "./ConfigTags";
 import { parseCidr, WireGuardSettings } from "./WgSettings";
 import Logger from "../../utils/Logging";
 
@@ -29,11 +40,9 @@ export class ConfigurationBuilder {
     }
 
     addStatsApi(): void {
-        const API_INBOUND_TAG = 'api-inbound';
-        const API_OUTBOUND_TAG = 'api-outbound';
         const statsInbound: Inbound = {
             listen: '127.0.0.1',
-            port: '18888',
+            port: STATS_PORT,
             settings: {
                 'networks': ['TCP'],
                 "address": "127.0.0.1"
@@ -73,7 +82,7 @@ export class ConfigurationBuilder {
         this.configRoot.services['tun'] = {
             "name": fdPlaceholder,
             "mtu": TUN_INTERFACE_MTU,
-            "tag": "tun",
+            "tag": TUN_INBOUND_TAG,
             "ips": [
                 {
                     "ip": [192, 18, 0, 1],
@@ -99,9 +108,9 @@ export class ConfigurationBuilder {
     addHttpInbound(): void {
         const httpInbound: Inbound = {
             protocol: 'http',
-            tag: 'http-in',
+            tag: HTTP_INBOUND_TAG,
             listen: '0.0.0.0',
-            port: '18888'
+            port: STATS_PORT
         };
         this.configRoot.inbounds.push(httpInbound);
     }
@@ -109,7 +118,7 @@ export class ConfigurationBuilder {
     addFreedomOutbound(prepend: boolean = false): void {
         const directOutbound: Outbound = {
             protocol: 'freedom',
-            tag: 'direct',
+            tag: DIRECT_OUTBOUND_TAG,
             settings: {}
         };
         if (prepend) {
@@ -122,19 +131,19 @@ export class ConfigurationBuilder {
     addRules(): void {
         // return;
         this.configRoot.router.rule.push({
-            tag: 'direct',
-            inboundTag: ['tun'],
+            tag: DIRECT_OUTBOUND_TAG,
+            inboundTag: [TUN_INBOUND_TAG],
             geoDomain: [{
                 code: 'cn',
-                filePath: '/data/storage/el2/base/files/geosite.dat',
+                filePath: GEOSITE_PATH,
             }]
         });
         this.configRoot.router.rule.push({
-            tag: 'direct',
-            inboundTag: ['tun'],
+            tag: DIRECT_OUTBOUND_TAG,
+            inboundTag: [TUN_INBOUND_TAG],
             geoip: [{
                 code: 'cn',
-                filePath: '/data/storage/el2/base/files/geoip.dat',
+                filePath: GEOIP_PATH,
             }]
         });
     }
@@ -144,7 +153,7 @@ export class ConfigurationBuilder {
             || wg.peerEndpoint.length === 0 || wg.localIp.length === 0) {
             // WireGuard is not configured yet; handing the kernel an empty key or
             // endpoint would fail when the outbound starts.
-            Logger.Warn(TAG, `WireGuard settings incomplete, skipping wg-outbound`);
+            Logger.Warn(TAG, `WireGuard settings incomplete, skipping ${WG_OUTBOUND_TAG}`);
             return;
         }
 
@@ -164,7 +173,7 @@ export class ConfigurationBuilder {
         }
 
         this.configRoot.outbounds.push({
-            tag: 'wg-outbound',
+            tag: WG_OUTBOUND_TAG,
             protocol: 'wireguard',
             settings: {
                 "wgDevice": {
@@ -200,7 +209,7 @@ export class ConfigurationBuilder {
         };
         this.configRoot.router.rule.unshift({
             'inboundTag': ['tun'],
-            tag: 'wg-outbound',
+            tag: WG_OUTBOUND_TAG,
             geoip: [gepIp]
         })
 

@@ -55,12 +55,15 @@ devecocli run --module entry                     # 构建 + 安装 + 启动
 devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 ```
 
-测试（当前没有 `devecocli test` 子命令）：
+测试（当前没有 `devecocli test` 子命令）。被测代码要能被 Local Test 覆盖，前提是该模块不 import 系统 API
+（`util` / `hilog` / `fs` 等）——`core/backup/BackupModel.ets` 和 `core/sharelink/LinkParsing.ets` 就是按这条切的。
 
 | 用例 | 位置 | 怎么跑 |
 | --- | --- | --- |
-| 纯逻辑 Local Test（不需要设备，不能用系统 API） | `entry/src/test/BackupModel.test.ets` | DevEco Studio 或 `hvigorw test -p module=entry`（需要完整 SDK） |
-| 真机沙箱端到端 | `entry/src/ohosTest/ets/test/BackupStore.test.ets` | `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` |
+| 纯逻辑 Local Test（不需要设备，不能用系统 API） | `entry/src/test/BackupModel.test.ets`、`entry/src/test/ShareLink.test.ets` | DevEco Studio，或 CLT 里的 `hvigorw test -p module=entry`（要 `DEVECO_SDK_HOME` 指向 CLT 的 sdk；跑测试需要 previewer 可执行文件，命令行工具只装了元数据时会失败，但 `UnitTestArkTS` 任务能验证编译） |
+| 真机沙箱端到端 | `entry/src/ohosTest/ets/test/BackupStore.test.ets`、`entry/src/ohosTest/ets/test/ShareLinkDecode.test.ets` | `devecocli build --modules entry@ohosTest` 出测试包，再 `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` |
+
+新增用例文件后要在 `entry/src/test/List.test.ets` 或 `entry/src/ohosTest/ets/test/List.test.ets` 里注册，否则不会被执行。
 
 ## 3. 目录地图
 
@@ -75,11 +78,12 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（启停内核、组配置）、`HomeListRow`、`HomeEditSheet`、`HomeCommon` |
 | `entry/src/main/ets/pages/Settings.ets` | WireGuard 参数、备份与还原入口 |
 | `entry/src/main/ets/pages/FilterListDemo.ets` | vendored `module_filter_list` 的 demo，不属于主功能 |
-| `entry/src/main/ets/core/config/ConfigManager.ets` | 配置目录读写、分组/连接 CRUD、变更通知（单例 `ConfigManager`） |
+| `entry/src/main/ets/core/config/ConfigManager.ets` | 配置目录读写、分组/连接 CRUD、变更通知（单例 `ConfigManager`）；`createGroup`/`importConnections` 是批量导入的入口（一次写盘 + 按名字或端点复用连接） |
+| `entry/src/main/ets/core/config/ConfigTags.ts` | 所有出站/入站 tag、stats 端口、geo 文件路径的单一来源。路由规则按 tag 指向出站，**这些值必须同源**：改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处） |
 | `entry/src/main/ets/core/config/Generation.ets` | `ConfigurationBuilder`：在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard |
 | `entry/src/main/ets/core/config/Config.ts` / `ConfigDefs.ts` / `ConfigMetadataTypes.ts` | 内核配置的纯类型（`.ts`，无 UI、无系统 API） |
 | `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md` |
-| `entry/src/main/ets/core/sharelink/` | 分享链接导入（目前只有 VMess） |
+| `entry/src/main/ets/core/sharelink/` | 分享链接导入：`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess`/`VMessUrl`/`VLESS`/`Shadowsocks`/`SocksHttp`/`SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util`/`hilog` 的边界，base64 由 `IBase64Codec` 注入） |
 | `entry/src/main/ets/vpn/VpnAbility.ets` | `VpnExtensionAbility`：建 TUN、替换 fd、起停内核、发内核事件 |
 | `entry/src/main/ets/vpn/VCoreManager.ets` | `libnative.so` 的 ArkTS 包装，错误串按 `>` 拆段后广播 |
 | `entry/src/main/ets/utils/Logging.ets` | 统一日志入口 `Logger.Info/Warn/Error` + 组件级 TAG |

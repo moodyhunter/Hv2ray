@@ -125,6 +125,10 @@
       "value": "解码结果"
     },
     {
+      "name": "cfg_messages",
+      "value": "导入提示"
+    },
+    {
       "name": "wg_note",
       "value": "为每次 VPN 会话生成的 “wg-outbound” 提供参数，下次启动时生效。"
     },

@@ -14,6 +14,11 @@ import { VCoreManager } from '../../vpn/VCoreManager';
 import { ConfigManager } from '../../core/config/ConfigManager';
 import { ConfigRoot } from '../../core/config/Config';
 import { ConfigurationBuilder } from '../../core/config/Generation';
+import {
+    DIRECT_OUTBOUND_TAG,
+    PROXY_OUTBOUND_TAG,
+    STATS_PORT_VALUE,
+} from '../../core/config/ConfigTags';
 import { stopKernel } from './HomeCommon';
 import Logger from '../../utils/Logging';
 
@@ -186,9 +191,9 @@ export struct HomeConnectionDetail {
 
         let params: VCoreManager.StartVCoreParams = {
             config: config,
-            statsPort: 18888,
-            directTag: 'direct',
-            proxyTag: 'outbound',
+            statsPort: STATS_PORT_VALUE,
+            directTag: DIRECT_OUTBOUND_TAG,
+            proxyTag: PROXY_OUTBOUND_TAG,
         }
         let want: Want = {
             bundleName: BUNDLE_NAME,

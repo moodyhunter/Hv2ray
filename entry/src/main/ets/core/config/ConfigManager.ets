@@ -13,6 +13,18 @@ import { CONNECTIONS_DIR, GROUPS_FILE, SETTINGS_FILE } from "../backup/BackupMod
 const TAG = 'config/ConfigManager';
 const CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config';
 
+/** 一条待导入的连接：名字 + 完整内核配置。 */
+export interface IImportedConnection {
+    name: string;
+    content: ConfigRoot;
+}
+
+export interface IImportSummary {
+    created: number;
+    updated: number;
+    skipped: number;
+}
+
 class Hv2rayConfigRoot extends ISerializable {
     groups: IGroup[];
     connections: Connection[];
@@ -172,15 +184,130 @@ export class ConfigManagerImpl {
             Logger.Error(TAG, `group ${groupId} does not exist`);
             return;
         }
+        this.insertConnectionWithoutSave(group, connectionName, content);
+        await this.saveConfigurations();
+        this.notifyChanged();
+    }
 
-        let conn = new Connection();
+    /**
+     * 建组。同名就复用已有的组——重复导入同一个机场包不该开出两个一样的分组。
+     * ssd:// 这类"一条链接一个分组"的格式需要它，之前只有私有的 ensureDefaultGroups。
+     */
+    public async createGroup(name: string): Promise<string> {
+        const trimmed = name.trim();
+        if (trimmed.length === 0) {
+            return '';
+        }
+        for (const group of this.groups.values()) {
+            if (group.name === trimmed) {
+                return group.id;
+            }
+        }
+        const created: IGroup = { id: generateRandomString(), name: trimmed, connections: [] };
+        this.groups.set(created.id, created);
+        await this.saveConfigurations();
+        this.notifyChanged();
+        return created.id;
+    }
+
+    /**
+     * 批量导入（订阅、机场包）。两件事是逐条调用 addConnectionToGroup 做不到的：
+     *   1. 只写一次 groups.json——否则 N 条连接会把同一个文件重写 N 次；
+     *   2. 复用已有连接——先按名字命中，名字没中但 (协议, 地址, 端口) 命中就更新内容并改名。
+     *      对照 Qv2ray 更新订阅的策略：节点改名或换 IP 都不该丢掉这条连接的历史。
+     */
+    public async importConnections(entries: IImportedConnection[], groupId: string): Promise<IImportSummary> {
+        const summary: IImportSummary = { created: 0, updated: 0, skipped: 0 };
+        const group = this.groups.get(groupId);
+        if (!group) {
+            Logger.Error(TAG, `cannot import into unknown group ${groupId}`);
+            summary.skipped = entries.length;
+            return summary;
+        }
+
+        for (const entry of entries) {
+            const existing = this.findConnectionByName(group, entry.name)
+                ?? await this.findConnectionByEndpoint(group, entry.content);
+            if (existing !== undefined) {
+                // 订阅里节点会改名，也常换 IP；两种情况都保留同一条连接
+                existing.name = entry.name;
+                await this.writeConnectionToFile(existing.id, entry.content);
+                summary.updated += 1;
+                continue;
+            }
+            this.insertConnectionWithoutSave(group, entry.name, entry.content);
+            summary.created += 1;
+        }
+
+        await this.saveConfigurations();
+        this.notifyChanged();
+        return summary;
+    }
+
+    private insertConnectionWithoutSave(group: IGroup, connectionName: string, content: ConfigRoot): void {
+        const conn = new Connection();
         conn.id = generateRandomString();
         conn.name = connectionName;
         this.connections.set(conn.id, conn);
         group.connections.push(conn.id);
-        await this.writeConnectionToFile(conn.id, content);
-        await this.saveConfigurations();
-        this.notifyChanged();
+        // 连接内容是各自的文件；groups.json 由调用方统一写一次
+        this.writeConnectionToFile(conn.id, content).catch((error: Error) => {
+            Logger.Error(TAG, `failed to write a connection file: ${error.message}`);
+        });
+    }
+
+    private findConnectionByName(group: IGroup, name: string): Connection | undefined {
+        const trimmed = name.trim();
+        if (trimmed.length === 0) {
+            return undefined;
+        }
+        for (const connId of group.connections) {
+            const conn = this.connections.get(connId);
+            if (conn !== undefined && conn.name === trimmed) {
+                return conn;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * 按 (协议, 地址, 端口) 认同一条连接。要看每条连接的配置，所以只在按名字没命中时才做，
+     * 并且只扫本组的连接——一个订阅组通常就是几十个节点，代价可控。
+     */
+    private async findConnectionByEndpoint(group: IGroup, probe: ConfigRoot): Promise<Connection | undefined> {
+        const probeKey = ConfigManagerImpl.endpointKeyOf(probe);
+        if (probeKey.length === 0) {
+            return undefined;
+        }
+        for (const connId of group.connections) {
+            const conn = this.connections.get(connId);
+            if (conn === undefined) {
+                continue;
+            }
+            const content = await this.loadConnectionFromFile(connId);
+            if (content !== undefined && ConfigManagerImpl.endpointKeyOf(content) === probeKey) {
+                return conn;
+            }
+        }
+        return undefined;
+    }
+
+    private static endpointKeyOf(content: ConfigRoot): string {
+        const outbounds = content.outbounds;
+        if (outbounds === undefined || outbounds.length === 0) {
+            return '';
+        }
+        const outbound = outbounds[0];
+        const settings = outbound.settings;
+        if (outbound.protocol === undefined || settings === undefined) {
+            return '';
+        }
+        const address = settings['address'];
+        const port = settings['port'];
+        if (typeof address !== 'string' || address.length === 0 || port === undefined) {
+            return '';
+        }
+        return outbound.protocol + '|' + address + '|' + port.toString();
     }
 
     public getGroupOfConnection(connId: string): IGroup | undefined {
