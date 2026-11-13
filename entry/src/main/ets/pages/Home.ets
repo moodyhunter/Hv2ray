@@ -25,9 +25,11 @@ const TAG = "Hv2ray-HomePage"
  * Navigation 自适应分栏参数：宽度大于 NAV_BAR_WIDTH + MIN_CONTENT_WIDTH 时
  * NavigationMode.Auto 才进入双栏模式，否则自动降级为单栏。
  * NAV_BAR_MIN/MAX 是双栏下拖动分割线的允许区间；实际可用上限还会被 MIN_CONTENT_WIDTH 夹取。
+ * NAV_BAR_WIDTH 是分栏的默认宽度，取值要能容下常见的长连接名（太窄会整列被省略号截断）。
+ * 它同时决定双栏的触发门槛：调这个值要一并确认门槛仍在目标设备的窗口宽度之内。
  */
 const DETAIL_ROUTE = 'homeConnectionDetail';
-const NAV_BAR_WIDTH = 300;
+const NAV_BAR_WIDTH = 400;
 const NAV_BAR_MIN_WIDTH = 240;
 const NAV_BAR_MAX_WIDTH = 520;
 const MIN_CONTENT_WIDTH = 360;
