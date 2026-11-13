@@ -71,7 +71,7 @@ export type ConfigChangeListener = () => void;
 
 @ObservedV2
 export class ConfigManagerImpl {
-    private readonly configPathBase: string = '/data/storage/el2/base/files/' + CONFIG_FILES_PATH_PREFIX;
+    private configPathBase: string = '/data/storage/el2/base/files/' + CONFIG_FILES_PATH_PREFIX;
     @Trace private groups: Map<string, IGroup> = new Map();
     @Trace private connections: Map<string, Connection> = new Map();
     @Trace private wgSettings: WireGuardSettings = new WireGuardSettings();
@@ -116,6 +116,19 @@ export class ConfigManagerImpl {
     /** 配置目录的绝对路径，备份/还原在这里读写配置文件。 */
     public get configDirPath(): string {
         return this.configPathBase;
+    }
+
+    /**
+     * 把配置目录指到别处，只给真机用例用：单例的路径在构造时就定成用户的配置目录了，
+     * 用例要是直接跑，就会在设备上盖掉现有的 groups.json / connections/。
+     * 换完目录要自己调 reloadConfigurations()，让内存里的分组和连接跟着新目录走。
+     */
+    public setConfigDirForTest(dir: string): void {
+        if (dir.length === 0) {
+            Logger.Warn(TAG, 'refusing to point the configuration at an empty directory');
+            return;
+        }
+        this.configPathBase = dir;
     }
 
     public async loadConfigurations(): Promise<void> {

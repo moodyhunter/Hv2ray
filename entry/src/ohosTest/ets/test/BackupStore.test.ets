@@ -89,6 +89,28 @@ async function seedConfigDir(): Promise<void> {
     await writeFixture(connectionConfigPath('c1'), '{ "remarks": "node-a", "server": "example.test" }');
 }
 
+/**
+ * 用户真实配置目录"现在的样子"：目录里的名字列表 + 两个入口文件的内容。
+ * 两次取到的串相等就等于没盖掉数据。只读，不产生任何写。
+ */
+async function snapshotRealConfigDir(dir: string): Promise<string> {
+    let names: string[] = [];
+    try {
+        if (dir.length === 0 || !fs.accessSync(dir)) {
+            return '<no configuration directory>';
+        }
+        names = await fs.listFile(dir);
+    } catch (error) {
+        return `<cannot list ${dir}>`;
+    }
+    let snapshot = 'files: ' + names.join(',') + '\n';
+    for (const name of [GROUPS_FILE, SETTINGS_FILE]) {
+        const content = await readFullFile(dir + '/' + name);
+        snapshot += name + ': ' + (content === undefined ? '<missing>' : content) + '\n';
+    }
+    return snapshot;
+}
+
 export default function backupStoreTest() {
     describe('backupStoreFileTest', () => {
         beforeAll((): void => {
@@ -264,33 +286,36 @@ export default function backupStoreTest() {
 
     describe('configManagerRestoreTest', () => {
         let backupFilePath = '';
+        // 这几步会经过单例真的读写配置目录，所以先把单例指到用例自己的沙箱临时目录：
+        // 指到 ConfigManager 默认路径的话，在真机上跑一次就把用户现有的连接盖掉了。
+        let realConfigDir = '';
+        let realDirBefore = '';
 
         beforeAll(async (): Promise<void> => {
             const context = abilityDelegatorRegistry.getAbilityDelegator()
                 .getAppContext();
             scratchDir = context.filesDir + '/backup-it';
-            ensureDir(scratchDir);
-            await ConfigManager.loadConfigurations();
+            // 从空的临时目录开始：上一轮没清干净的话，残留的配置会让下面的断言假绿。
+            await resetScratch();
+            realConfigDir = ConfigManager.configDirPath;
+            realDirBefore = await snapshotRealConfigDir(realConfigDir);
+            ConfigManager.setConfigDirForTest(scratchDir + '/config');
+            await ConfigManager.reloadConfigurations();
             await ConfigManager.saveConfigurations();
             backupFilePath = scratchDir + '/roundtrip.json';
         });
 
         afterAll(async (): Promise<void> => {
-            // 别把用例建出来的连接留在设备上。
-            const text = await readFullFile(backupFilePath);
-            const envelope = text === undefined ? undefined : decodeBackupEnvelope(text).envelope;
-            if (envelope !== undefined) {
-                for (const connection of envelope.snapshot.connections) {
-                    if (connection.name === TEST_NODE_NAME) {
-                        await ConfigManager.removeConnection(connection.id);
-                    }
-                }
-            }
             try {
                 await fs.rmdir(scratchDir);
             } catch (error) {
                 // 已经没了
             }
+            // 单例不能停在一个刚被删掉的目录上；换回真实路径后再 reload，
+            // 否则内存里留的还是临时目录那一套。这里不写配置文件，
+            // 只在真实目录不存在时把它 mkdir 出来。
+            ConfigManager.setConfigDirForTest(realConfigDir);
+            await ConfigManager.reloadConfigurations();
         });
 
         it('restores_a_removed_connection_through_a_backup_file', TestType.FUNCTION,
@@ -335,6 +360,15 @@ export default function backupStoreTest() {
                 if (restored !== undefined) {
                     expect(restored.name).assertEqual(TEST_NODE_NAME);
                 }
+                done();
+            });
+
+        // 这条放在最后：前面那条是真的经过单例读写配置目录，跑完用户那边的数据必须一个字都没变。
+        // 保证本身没有别的东西守着——以后谁新增一条直接用 ConfigManager 又忘了换目录的用例，这里才会红。
+        it('leaves_the_users_real_config_dir_untouched', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                expect(realConfigDir.length > 0).assertTrue();
+                expect(await snapshotRealConfigDir(realConfigDir)).assertEqual(realDirBefore);
                 done();
             });
     });

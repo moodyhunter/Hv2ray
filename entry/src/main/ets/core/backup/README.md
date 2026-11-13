@@ -241,4 +241,10 @@ connections/aB3xK9qL.json
 （`hdc` 用 `/data/app/bin/hdc`，PATH 上那个不回显）。都要注册进
 `entry/src/ohosTest/ets/test/List.test.ets`，否则不会被执行。
 
+经过 `ConfigManager` 的那条端到端用例不许写用户真实的配置目录：它先 `setConfigDirForTest(<filesDir>/backup-it/config)`
+把单例指到用例自建的那份，再 `reloadConfigurations()`（换目录之后必须 reload，否则内存里还是真实目录那一套数据），
+`afterAll` 里删掉临时目录、把单例指回原路径并再 reload 一次。最后那条 `leaves_the_users_real_config_dir_untouched`
+比较真实目录跑前跑后的快照，钉住这个保证。`exportBackupToUri` / `importBackupFromUri`
+读的就是 `ConfigManager.configDirPath`，换目录对它们自动生效。
+
 改格式时两边都要过：新增 `version` 分支就补一条「过新/过旧」的用例，改修复规则就补对应的 `planBackupRestore` 用例。

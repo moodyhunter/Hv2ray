@@ -72,7 +72,14 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | 用例（都在 `entry/src/ohosTest/ets/test/`） | 覆盖的东西 | 要不要设备状态 |
 | --- | --- | --- |
 | `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配 | 不要：不碰 fs、不建 context |
-| `BackupStore.test.ets`、`ShareLinkDecode.test.ets` | 真实配置目录读写、`@kit.ArkTS` 的 base64 行为 | 要：这两类只能在沙箱里验 |
+| `BackupStore.test.ets`、`ShareLinkDecode.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为 | 要：这两类只能在沙箱里验 |
+
+真机用例不许盖掉设备上现有的数据：走 `ConfigManager` 单例的那几步（`BackupStore.test.ets` 的导出/导入）
+先 `ConfigManager.setConfigDirForTest(<filesDir>/backup-it/config)` 把单例指到用例自建的临时目录，
+再 `reloadConfigurations()` 之后才跑；`afterAll` 删掉临时目录，把单例指回原路径**并且再 reload 一次**——
+只指路径不 reload，内存里留的就是临时目录那一套数据。`BackupStore.test.ets` 最后那条
+`leaves_the_users_real_config_dir_untouched` 钉的就是这个保证。之前它直接写 `config-debug/`——
+测试跑一遍就等于改了用户的 `groups.json` 和连接文件。
 
 新增用例文件后要在 `entry/src/ohosTest/ets/test/List.test.ets` 里注册，否则不会被执行。
 
