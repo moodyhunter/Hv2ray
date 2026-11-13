@@ -6,7 +6,7 @@ import {
     kernelStatusLabel,
     prettyPrintBytes
 } from '../PageCommon';
-import { ConfigManager } from '../../core/config/ConfigManager';
+import { ConfigManager, ConfigChangeListener } from '../../core/config/ConfigManager';
 import { ConfigRoot } from '../../core/config/Config';
 import { LaunchFailure, LaunchMode } from '../../core/vpnlaunch/LaunchModel';
 import { VpnLauncher } from '../../core/vpnlaunch/VpnLauncher';
@@ -62,6 +62,12 @@ class ConnectionInfo {
     }
 
     static async getConnectionInfo(connId: string): Promise<ConnectionInfo | undefined> {
+        // 先认索引再看文件：还原备份不会删掉 connections/ 下的旧文件（core/backup/README.md 4.2），
+        // 只读文件就会把一份不再被任何分组引用的配置当成当前连接的信息。
+        if (ConfigManager.getConnection(connId) === undefined) {
+            Logger.Warn(TAG, `connection ${connId} is not in the configuration index`);
+            return undefined;
+        }
         // 连接文件可能在别处被删掉或写坏，这里不能假定它一定读得出来：
         // 直接把 undefined 传进构造函数会在 root.outbounds 上抛异常，
         // 结果是详情区静默地没有连接信息，启动时又把空配置交给内核。
@@ -86,6 +92,16 @@ export struct HomeConnectionDetail {
     @Event onFullVpnChange: (isFullVpn: boolean) => void = (_isFullVpn: boolean): void => {
     };
     @Local connectionInfo: ConnectionInfo | undefined = undefined;
+    /**
+     * 还原备份换掉的是内存里的连接实例，id 不变，所以 @Monitor('connectionIdValue') 不会触发。
+     * 只让左列表跟着配置变更走的话，右侧会停在上一次读到的 host/协议上，这里同样订阅。
+     */
+    private configListener: ConfigChangeListener = (): void => {
+        // 不能把这次通知卡在异步重载上；失败只在日志里留痕，界面退回"未选择连接"。
+        this.reloadConnectionInfo().catch((): void => {
+            Logger.Error(TAG, `failed to reload the detail of ${this.connectionIdValue}`);
+        });
+    };
 
     @Monitor('connectionIdValue')
     async onConnectionIdChanged() {
@@ -93,7 +109,12 @@ export struct HomeConnectionDetail {
     }
 
     async aboutToAppear(): Promise<void> {
+        ConfigManager.onChanged(this.configListener);
         await this.reloadConnectionInfo();
+    }
+
+    aboutToDisappear(): void {
+        ConfigManager.offChanged(this.configListener);
     }
 
     private async reloadConnectionInfo(): Promise<void> {

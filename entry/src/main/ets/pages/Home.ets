@@ -16,6 +16,7 @@ import {
     HomeGroupRow
 } from './components/HomeCommon';
 import { VpnLauncher } from '../core/vpnlaunch/VpnLauncher';
+import { Connection } from '../core/config/Connection';
 import Logger from '../utils/Logging';
 
 const TAG = "Hv2ray-HomePage"
@@ -54,6 +55,12 @@ export struct Home {
     @Local private navMode: NavigationMode = NavigationMode.Stack;
     @Local private filterKeyword: string = '';
     @Local private groupRows: HomeGroupRow[] = [];
+    /**
+     * 派生视图的实例按 id 复用（见 refreshGroupRows）。列表的键值就是分组 id 和连接 id，
+     * 实例身份必须稳定，内容变化才可能通过 components/HomeCommon.ets 里的 @Trace 属性传下去。
+     */
+    private groupRowCache: Map<string, HomeGroupRow> = new Map();
+    private connectionRowCache: Map<string, HomeConnectionRow> = new Map();
     @Local private isEditSheetShown: boolean = false;
     @Local private editDraft: HomeEditDraft = new HomeEditDraft();
     private configListener: ConfigChangeListener = (): void => {
@@ -92,14 +99,19 @@ export struct Home {
     }
 
     /**
-     * 左列表是 ConfigManager 数据的派生视图：结构变化（新增/删除/移动分组）通过
-     * 重新推导这份视图来反映，连接名变化由 @Trace 直接刷新对应行。
+     * 左列表是 ConfigManager 数据的派生视图。这里不新建视图实例，而是按 id 取回上一次那个，
+     * 再把内容写进被 @Trace 装饰的属性：分组名、成员数组、连接实例都在观测范围内，
+     * 所以"键值没变、内容变了"的操作（还原备份、改名、移动分组）也能立刻反映到界面上。
+     * 整份数组仍然重新赋值——那是给真正的增删分组换键值用的。
      */
     private refreshGroupRows(): void {
         const keyword = this.filterKeyword.trim().toLowerCase();
         const rows: HomeGroupRow[] = [];
+        const liveGroups: Set<string> = new Set<string>();
+        const liveConnections: Set<string> = new Set<string>();
 
         for (const group of Array.from(ConfigManager.allGroups.values())) {
+            liveGroups.add(group.id);
             const connections: HomeConnectionRow[] = [];
             for (const connId of group.connections) {
                 const connection = ConfigManager.getConnection(connId);
@@ -107,10 +119,12 @@ export struct Home {
                     Logger.Warn(TAG, `group ${group.id} references unknown connection ${connId}`);
                     continue;
                 }
+                liveConnections.add(connId);
+                // 先绑定再过滤：缓存里的行不能因为关键字没命中就停在旧的连接实例上
+                const row = this.takeConnectionRow(connection, group.id);
                 if (keyword.length > 0 && connection.name.toLowerCase().indexOf(keyword) < 0) {
                     continue;
                 }
-                const row: HomeConnectionRow = { connection: connection, groupId: group.id };
                 connections.push(row);
             }
 
@@ -118,11 +132,51 @@ export struct Home {
                 continue;
             }
 
-            const groupRow: HomeGroupRow = { id: group.id, name: group.name, connections: connections };
+            const groupRow = this.takeGroupRow(group.id, group.name);
+            groupRow.name = group.name;
+            groupRow.connections = connections;
             rows.push(groupRow);
         }
 
+        this.pruneRowCache(liveGroups, liveConnections);
         this.groupRows = rows;
+    }
+
+    private takeGroupRow(groupId: string, name: string): HomeGroupRow {
+        const existing = this.groupRowCache.get(groupId);
+        if (existing !== undefined) {
+            return existing;
+        }
+        const created = new HomeGroupRow(groupId, name);
+        this.groupRowCache.set(groupId, created);
+        return created;
+    }
+
+    private takeConnectionRow(connection: Connection, groupId: string): HomeConnectionRow {
+        const existing = this.connectionRowCache.get(connection.id);
+        if (existing !== undefined) {
+            // 还原备份之后同一个 id 对应的是新的 Connection 实例；移动分组会换归属。
+            existing.connection = connection;
+            existing.groupId = groupId;
+            return existing;
+        }
+        const created = new HomeConnectionRow(connection, groupId);
+        this.connectionRowCache.set(connection.id, created);
+        return created;
+    }
+
+    /** 只留还存在的分组和连接：删掉的不能留在缓存里，否则视图实例会一直涨。 */
+    private pruneRowCache(liveGroups: Set<string>, liveConnections: Set<string>): void {
+        for (const groupId of Array.from(this.groupRowCache.keys())) {
+            if (!liveGroups.has(groupId)) {
+                this.groupRowCache.delete(groupId);
+            }
+        }
+        for (const connId of Array.from(this.connectionRowCache.keys())) {
+            if (!liveConnections.has(connId)) {
+                this.connectionRowCache.delete(connId);
+            }
+        }
     }
 
     private showDetail(connectionId: string): void {
@@ -456,7 +510,7 @@ export struct Home {
                                             },
                                         })
                                     })
-                                    .key((item: HomeConnectionRow): string => item.connection.id)
+                                    .key((item: HomeConnectionRow): string => item.connId)
                             }
                         })
                         .key((item: HomeGroupRow): string => item.id)
