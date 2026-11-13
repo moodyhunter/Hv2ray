@@ -1,0 +1,357 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+/**
+ * 配置模型（决策 + 记录格式）的用例：纯逻辑，不建 context、不碰文件系统。
+ *
+ * 这一层能这么跑起来的前提是 ConfigModel 不 import fs / application / BuildProfile，
+ * 也不 import ConfigCommon 那几个读写函数：输入是摊平的文件正文，输出是要落盘的
+ * { path, content } 与要删的相对路径。落盘只在 core/config/ConfigManager.ets。
+ * 注意"纯"这里指用例不用准备设备状态；Logger 仍然在用（ISerializable 的日志保持原样），
+ * hilog 在测试进程里本来就能跑。
+ *
+ * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、导入时"名字优先、端点其次"
+ * 的匹配、以及"改一个连接不许把索引写 N 遍"。id 用确定序列，否则新建连接的 id 没法断言。
+ */
+
+import { describe, expect, it, TestType } from '@ohos/hypium';
+import { connectionConfigPath, GROUPS_FILE, SETTINGS_FILE } from '../../../main/ets/core/backup/BackupModel';
+import { ConfigRoot } from '../../../main/ets/core/config/Config';
+import {
+    ConfigIdGenerator,
+    ConfigModel,
+    endpointKeyOf,
+    IConfigChanges,
+    IGroupPlan,
+    IImportPlan,
+    IOperationPlan
+} from '../../../main/ets/core/config/ConfigModel';
+import { IGroup, IImportedConnection } from '../../../main/ets/core/config/ConfigRecords';
+import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
+
+// ---------------------------------------------------------------- 测试输入
+
+/** 确定序列的 id 生成器：新建的组/连接按 c1、c2… 递增，断言才写得出来。 */
+function makeIdSequence(): ConfigIdGenerator {
+    let next = 0;
+    return (): string => {
+        next += 1;
+        return `c${next}`;
+    };
+}
+
+function rootOf(protocol: string, address: string, port: number): ConfigRoot {
+    return JSON.parse('{"inbounds":[],"outbounds":[{"tag":"outbound","protocol":"' + protocol
+        + '","settings":{"address":"' + address + '","port":' + port + ',"uuid":"u"}}],"router":{"rule":[]}}') as ConfigRoot;
+}
+
+function entryOf(name: string, protocol: string, address: string, port: number): IImportedConnection {
+    return { name: name, content: rootOf(protocol, address, port) };
+}
+
+function emptyContents(): Map<string, ConfigRoot> {
+    return new Map<string, ConfigRoot>();
+}
+
+/** 建一个 fresh 模型：默认组 + 订阅组都在，连接索引为空。 */
+function seededModel(): ConfigModel {
+    const model = new ConfigModel(makeIdSequence());
+    model.ingestRecords(undefined, undefined);
+    return model;
+}
+
+function writePaths(changes: IConfigChanges): string {
+    return changes.writes.map((write): string => write.path).join(',');
+}
+
+function writeWith(changes: IConfigChanges, path: string): string | undefined {
+    for (const write of changes.writes) {
+        if (write.path === path) {
+            return write.content;
+        }
+    }
+    return undefined;
+}
+
+function memberIds(model: ConfigModel, groupId: string): string {
+    const group: IGroup | undefined = model.getGroup(groupId);
+    return group === undefined ? '' : group.connections.join(',');
+}
+
+export default function configModelTest() {
+    describe('configModelTest', () => {
+        // ------------------------------------------------------------ 记录格式（磁盘契约）
+
+        it('renders_groups_json_in_the_shape_the_backup_reads', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const plan: IOperationPlan = model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+            expect(plan.ok).assertTrue();
+
+            const text = writeWith(plan.changes, GROUPS_FILE);
+            expect(text !== undefined).assertTrue();
+            if (text === undefined) {
+                return;
+            }
+            // 2 空格缩进与字段名是备份读的东西，变了就是整片 diff 变色 / 还原读不到。
+            expect(text.startsWith('{\n  "groups": [\n')).assertTrue();
+            expect(text.includes('"id": "default"')).assertTrue();
+            expect(text.includes('"id": "c1"')).assertTrue();
+            expect(text.includes('"name": "node-a"')).assertTrue();
+            expect(text.includes('"metadata": {}')).assertTrue();
+            // 连接正文走另一条：connections/<id>.json，与 BackupModel 同一个路径词汇。
+            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+            const connectionText = writeWith(plan.changes, connectionConfigPath('c1'));
+            expect(connectionText !== undefined && connectionText.includes('"address": "a.example"')).assertTrue();
+        });
+
+        it('reads_back_what_it_rendered', TestType.FUNCTION, (): void => {
+            const first = seededModel();
+            const added = first.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+            const groupsText = writeWith(added.changes, GROUPS_FILE);
+            expect(groupsText !== undefined).assertTrue();
+            if (groupsText === undefined) {
+                return;
+            }
+
+            const second = new ConfigModel(makeIdSequence());
+            second.ingestRecords(groupsText, undefined);
+            expect(second.getConnection('c1')?.name).assertEqual('node-a');
+            expect(memberIds(second, 'default')).assertEqual('c1');
+            // 逐字往返：同一份数据再渲染一次必须还是那段文本，否则还原会越写越变。
+            expect(second.renderGroupsRecord().content).assertEqual(groupsText);
+        });
+
+        it('keeps_builtin_wireguard_defaults_when_settings_are_unreadable', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.ingestRecords(undefined, 'not json');
+            expect(model.wireGuard.mtu).assertEqual(1420);
+            expect(model.wireGuard.privateKey).assertEqual('');
+
+            // 渲染用的是传进去的那份，不是当前值：saveWireGuardSettings 只在写成功后才推进内存。
+            const pending = new WireGuardSettings();
+            pending.privateKey = 'pending';
+            pending.mtu = 1280;
+            const rendered = model.renderSettingsRecord(pending);
+            expect(rendered.path).assertEqual(SETTINGS_FILE);
+            expect(rendered.content.includes('"privateKey": "pending"')).assertTrue();
+            expect(model.wireGuard.privateKey).assertEqual('');
+            model.setWireGuard(pending);
+            expect(model.wireGuard.mtu).assertEqual(1280);
+        });
+
+        it('reads_settings_json_into_the_wireguard_values', TestType.FUNCTION, (): void => {
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined, '{\n  "privateKey": "k",\n  "mtu": 1300,\n  "routes": ["100.64.0.0/10", ""]\n}');
+            expect(model.wireGuard.privateKey).assertEqual('k');
+            expect(model.wireGuard.mtu).assertEqual(1300);
+            // 空串被 doFill 丢掉，这是既有行为，钉住它别在重构里漂走。
+            expect(JSON.stringify(model.wireGuard.routes)).assertEqual('["100.64.0.0/10"]');
+            const rendered = model.renderSettingsRecord(model.wireGuard);
+            expect(rendered.path).assertEqual(SETTINGS_FILE);
+            expect(rendered.content.startsWith('{\n  "privateKey": "k",')).assertTrue();
+        });
+
+        // ------------------------------------------------------------ 默认组与建组
+
+        it('seeds_default_and_subscription_groups_only_once', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.ingestRecords(undefined, undefined);
+            expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
+            expect(model.allGroups.get('default')?.name).assertEqual('Default');
+        });
+
+        it('reuses_a_group_with_the_same_name_and_writes_nothing_for_it', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const plan: IGroupPlan = model.planCreateGroup('  Air  ');
+            expect(plan.id).assertEqual('c1');
+            expect(plan.created).assertTrue();
+            expect(plan.changes.writes.length).assertEqual(1);
+
+            // 名字存的是 trim 后的；再建一次同名应当复用，并且不产生第二次写盘。
+            const again = model.planCreateGroup('Air');
+            expect(again.id).assertEqual('c1');
+            expect(again.created).assertFalse();
+            expect(again.changes.writes.length).assertEqual(0);
+            expect(model.allGroups.get('c1')?.name).assertEqual('Air');
+
+            expect(model.planCreateGroup('   ').id).assertEqual('');
+        });
+
+        // ------------------------------------------------------------ 批量导入的匹配
+
+        it('prefers_the_name_match_over_the_endpoint_match', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.planAddConnection('subscription', 'node-a', rootOf('vmess', 'a.example', 443));
+
+            const plan: IImportPlan = model.planImport('subscription',
+                [entryOf('node-a', 'ss', 'b.example', 8388)], emptyContents());
+            expect(plan.ok).assertTrue();
+            expect(plan.summary.updated).assertEqual(1);
+            expect(plan.summary.created).assertEqual(0);
+            expect(plan.summary.skipped).assertEqual(0);
+            // 同一条连接：换了内容、换了协议也还是它，历史不丢。
+            expect(model.getConnection('c1') !== undefined).assertTrue();
+            expect(memberIds(model, 'subscription')).assertEqual('c1');
+            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+        });
+
+        it('matches_by_endpoint_when_the_name_is_gone', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.planAddConnection('subscription', 'node-a', rootOf('vmess', 'a.example', 443));
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootOf('vmess', 'a.example', 443));
+
+            const plan = model.planImport('subscription', [entryOf('renamed-node', 'vmess', 'a.example', 443)], contents);
+            expect(plan.summary.updated).assertEqual(1);
+            expect(plan.summary.created).assertEqual(0);
+            // 改名不换实例：界面靠 Connection 自己的 @Trace name 刷新。
+            expect(model.getConnection('c1')?.name).assertEqual('renamed-node');
+            expect(model.allConnections.size).assertEqual(1);
+        });
+
+        it('treats_duplicate_endpoints_inside_one_import_as_one_connection', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            // 两条名字不同、端点相同的：第一条建出来以后，第二条必须在内存里认同它——
+            // 原先这取决于"刚 fire-and-forget 出去的文件写完没有"，会偶发开出两条。
+            const plan = model.planImport('subscription',
+                [entryOf('node-a', 'vmess', 'same.example', 443), entryOf('node-b', 'vmess', 'same.example', 443)],
+                emptyContents());
+            expect(plan.summary.created).assertEqual(1);
+            expect(plan.summary.updated).assertEqual(1);
+            expect(model.allConnections.size).assertEqual(1);
+            expect(model.getConnection('c1')?.name).assertEqual('node-b');
+        });
+
+        it('creates_a_connection_when_neither_match_hits', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const plan = model.planImport('subscription', [entryOf('node-new', 'vmess', 'new.example', 1234)],
+                emptyContents());
+            expect(plan.summary.created).assertEqual(1);
+            expect(model.getConnection('c1')?.name).assertEqual('node-new');
+            // 顺序也要钉：连接正文在前，索引在后。
+            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+        });
+
+        it('writes_groups_json_once_per_import', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const plan = model.planImport('subscription',
+                [entryOf('n1', 'vmess', 'h1.example', 1), entryOf('n2', 'vmess', 'h2.example', 2),
+                    entryOf('n3', 'vmess', 'h3.example', 3)], emptyContents());
+            expect(plan.summary.created).assertEqual(3);
+            // 逐条调用做不到这件事：同一个 groups.json 只该写一次。
+            const groupsWrites = plan.changes.writes.filter((write): boolean => write.path === GROUPS_FILE);
+            expect(groupsWrites.length).assertEqual(1);
+            expect(plan.changes.writes.length).assertEqual(4);
+        });
+
+        it('skips_everything_for_an_unknown_group', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const plan = model.planImport('no-such-group', [entryOf('n1', 'vmess', 'h1.example', 1),
+                entryOf('n2', 'vmess', 'h2.example', 2)], emptyContents());
+            expect(plan.ok).assertFalse();
+            expect(plan.summary.skipped).assertEqual(2);
+            expect(plan.summary.created).assertEqual(0);
+            expect(plan.changes.writes.length).assertEqual(0);
+            expect(plan.changes.deletes.length).assertEqual(0);
+        });
+
+        it('refuses_to_match_on_an_incomplete_endpoint', TestType.FUNCTION, (): void => {
+            // 取不出可用字段就返回空串，空串不参与匹配——否则两条都缺 address 的会被认成同一条。
+            expect(endpointKeyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
+            expect(endpointKeyOf(JSON.parse('{"outbounds":[{"settings":{"address":"h","port":1}}]}') as ConfigRoot))
+                .assertEqual('');
+            expect(endpointKeyOf(JSON.parse('{"outbounds":[{"protocol":"vmess"}]}') as ConfigRoot)).assertEqual('');
+            expect(endpointKeyOf(JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"port":1}}]}') as ConfigRoot))
+                .assertEqual('');
+            expect(endpointKeyOf(JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"","port":1}}]}') as ConfigRoot))
+                .assertEqual('');
+            expect(endpointKeyOf(rootOf('vmess', 'h.example', 443))).assertEqual('vmess|h.example|443');
+
+            const model = seededModel();
+            const noAddress = JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"port":1}}]}') as ConfigRoot;
+            const plan = model.planImport('subscription', [
+                { name: 'x', content: noAddress },
+                { name: 'y', content: noAddress }
+            ], emptyContents());
+            expect(plan.summary.created).assertEqual(2);
+        });
+
+        // ------------------------------------------------------------ 索引不变量
+
+        it('removes_the_connection_from_every_group_that_lists_it', TestType.FUNCTION, (): void => {
+            const model = new ConfigModel(makeIdSequence());
+            // 一个连接被两个组引用（还原或坏数据都可能这样）：删除要把每个组里的引用都剔掉。
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["shared"]},'
+                + '{"id":"other","name":"Other","connections":["shared"]}],'
+                + '"connections":[{"id":"shared","name":"s","metadata":{}}]}', undefined);
+            expect(memberIds(model, 'default')).assertEqual('shared');
+            expect(memberIds(model, 'other')).assertEqual('shared');
+
+            const plan = model.planRemove('shared');
+            expect(plan.ok).assertTrue();
+            expect(memberIds(model, 'default')).assertEqual('');
+            expect(memberIds(model, 'other')).assertEqual('');
+            expect(model.getConnection('shared')).assertUndefined();
+            expect(plan.changes.deletes.join(',')).assertEqual(`${connectionConfigPath('shared')}`);
+            expect(plan.changes.writes.length).assertEqual(1);
+
+            expect(model.planRemove('missing').ok).assertFalse();
+        });
+
+        it('moves_a_connection_into_the_target_group_only_once', TestType.FUNCTION, (): void => {
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["c"]},'
+                + '{"id":"other","name":"Other","connections":[]}],'
+                + '"connections":[{"id":"c","name":"n","metadata":{}}]}', undefined);
+
+            const plan = model.planMove('c', 'other');
+            expect(plan.ok).assertTrue();
+            expect(memberIds(model, 'other')).assertEqual('c');
+            expect(memberIds(model, 'default')).assertEqual('');
+            // 正文不动，只重写索引。
+            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+
+            expect(model.planMove('c', 'no-such-group').ok).assertFalse();
+            expect(model.planMove('no-such-connection', 'default').ok).assertFalse();
+        });
+
+        it('rejects_an_empty_or_unknown_rename', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+
+            const empty = model.planRename('c1', '   ');
+            expect(empty.ok).assertFalse();
+            expect(empty.changes.writes.length).assertEqual(0);
+            expect(model.getConnection('c1')?.name).assertEqual('node-a');
+
+            const renamed = model.planRename('c1', '  node-b  ');
+            expect(renamed.ok).assertTrue();
+            expect(model.getConnection('c1')?.name).assertEqual('node-b');
+            expect(writePaths(renamed.changes)).assertEqual(`${GROUPS_FILE}`);
+
+            expect(model.planRename('missing', 'x').ok).assertFalse();
+        });
+
+        it('plans_only_the_connection_file_for_a_content_update', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+            const plan = model.planUpdateContent('c1', rootOf('vless', 'b.example', 8443));
+            expect(plan.ok).assertTrue();
+            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')}`);
+            expect(model.planUpdateContent('missing', rootOf('vmess', 'h', 1)).ok).assertFalse();
+
+            const unknownGroup = model.planAddConnection('no-such-group', 'x', rootOf('vmess', 'h', 1));
+            expect(unknownGroup.ok).assertFalse();
+            expect(unknownGroup.changes.writes.length).assertEqual(0);
+        });
+
+        it('clear_drops_everything_so_a_reload_cannot_merge_twice', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+            model.clear();
+            expect(model.allConnections.size).assertEqual(0);
+            expect(model.allGroups.size).assertEqual(0);
+            model.ingestRecords(undefined, undefined);
+            expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
+        });
+    });
+}

@@ -1,21 +1,13 @@
 import fs from '@ohos.file.fs';
 import Logger from '../../utils/Logging';
 import { util } from '@kit.ArkTS';
-import { ISerializable } from '../common/ISerializable';
-import { Ctor, extendsBase } from '../common/SerializableTypes';
 
 const TAG = 'config/ConfigCommon';
 
-export interface IGroup {
-    id: string;
-    name: string;
-    connections: string[]; // connection id
-}
-
-export interface IConnection {
-    id: string;
-    name: string;
-}
+// IGroup / IImportedConnection / IImportSummary 在 ConfigRecords.ts：纯类型不能待在这个
+// import fs 的文件里，否则决策层一 import 就把文件系统拖进来。
+// 文本 → 记录对象、记录对象 → 文本的解析与渲染在 ConfigModel.ets（那里是格式的唯一来源）；
+// 这个文件只搬运字节。
 
 function decodeText(arrayBufer: ArrayBuffer): string {
     const decoder = new util.TextDecoder();
@@ -44,40 +36,6 @@ export async function readFullFile(filePath: string): Promise<string | undefined
 
     const strContent = decodeText(buffer);
     return strContent;
-}
-
-export async function loadFromFile<T>(ctor: Ctor<T>, filePath: string): Promise<T | undefined> {
-    const strContent = await readFullFile(filePath);
-    if (!strContent) {
-        return undefined;
-    }
-
-    try {
-        if (extendsBase(ISerializable, ctor)) {
-            const input: object = JSON.parse(strContent);
-            const obj: T = new ctor();
-            (obj as ISerializable)
-                .Fill(input);
-            return obj as T;
-        } else {
-            return JSON.parse(strContent) as T;
-        }
-    } catch (e) {
-        // 读不出内容就返回 undefined，不能拿空对象顶上：调用方都按 undefined 走
-        // "读不到"的分支，而一个空对象会被当成合法配置继续传下去。
-        Logger.Error(TAG, `failed to parse JSON in '${filePath}'`);
-        return undefined;
-    }
-}
-
-export async function saveToFile<T>(t: T, filePath: string): Promise<boolean> {
-    let content: string;
-    if (t instanceof ISerializable) {
-        content = JSON.stringify(t.Serialize(), undefined, 2);
-    } else {
-        content = JSON.stringify(t, undefined, 2);
-    }
-    return await writeTextFile(content, filePath);
 }
 
 export async function writeTextFile(content: string, filePath: string): Promise<boolean> {

@@ -2,66 +2,25 @@ import { application } from "@kit.AbilityKit";
 import { DEBUG } from "BuildProfile";
 import Logger from "../../utils/Logging";
 import fs from '@ohos.file.fs';
+import {
+    CONNECTIONS_DIR,
+    connectionConfigPath,
+    GROUPS_FILE,
+    SETTINGS_FILE
+} from "../backup/BackupModel";
 import { ConfigRoot } from "./Config";
-import { IGroup, loadFromFile, saveToFile } from "./ConfigCommon";
-import { Ctor } from "../common/SerializableTypes";
-import { ISerializable } from "../common/ISerializable";
+import { readFullFile, writeTextFile } from "./ConfigCommon";
+import { ConfigModel, IConfigChanges, parseRecordText } from "./ConfigModel";
+import { IGroup, IImportedConnection, IImportSummary } from "./ConfigRecords";
 import { Connection } from "./Connection";
 import { WireGuardSettings } from "./WgSettings";
-import { CONNECTIONS_DIR, GROUPS_FILE, SETTINGS_FILE } from "../backup/BackupModel";
 
 const TAG = 'config/ConfigManager';
 const CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config';
 
-/** 一条待导入的连接：名字 + 完整内核配置。 */
-export interface IImportedConnection {
-    name: string;
-    content: ConfigRoot;
-}
-
-export interface IImportSummary {
-    created: number;
-    updated: number;
-    skipped: number;
-}
-
-class Hv2rayConfigRoot extends ISerializable {
-    groups: IGroup[];
-    connections: Connection[];
-
-    constructor() {
-        super('Hv2rayConfigRoot');
-        this.groups = [];
-        this.connections = [];
-    }
-
-    protected doSerialize(): object {
-        const obj: object = new Object;
-        obj['groups'] = this.groups;
-        obj['connections'] = this.connections.map(connection => connection.Serialize());
-        return obj;
-    }
-
-    protected doFill(input: object): void {
-        this.groups = input['groups'] as IGroup[];
-        const arrayObj = input['connections'] as object[];
-        for (let i = 0; i < arrayObj.length; i++) {
-            const obj = arrayObj[i] as object;
-            const conn = new Connection();
-            conn.Fill(obj);
-            this.connections.push(conn);
-        }
-    }
-}
-
-function generateRandomString(length: number = 16) {
-    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-    let result = '';
-    for (let i = 0; i < length; i++) {
-        result += characters.charAt(Math.floor(Math.random() * characters.length));
-    }
-    return result;
-}
+// 这两个类型现在定义在纯的 ConfigRecords.ts（决策层要用，决策层不能 import 这个带 fs 的文件）。
+// 从这儿转出去：调用方的 import 语句不用改。
+export { IImportedConnection, IImportSummary } from "./ConfigRecords";
 
 /**
  * Notified whenever the in-memory group/connection set changes, so UI that keeps a
@@ -69,12 +28,20 @@ function generateRandomString(length: number = 16) {
  */
 export type ConfigChangeListener = () => void;
 
+/**
+ * 配置的文件读写后端 + 进程内单例。这里只剩四件事：定路径、读正文、把 ConfigModel 生成的写计划
+ * 落盘、通知界面。所有决策与记录格式在 core/config/ConfigModel.ets——与 core/backup/ 的
+ * Model/Store、core/vpnlaunch/ 的 Model/Launcher 同一个切法。
+ *
+ * 公共 API 与拆分前一字不改，包括返回值语义：布尔表示"落盘是否成功"，不是"内存改没改"；
+ * 失败只记日志，文案由界面自己决定。@Trace 的活状态现在在 model 里，这里只把同一个实例交出去——
+ * Home 的行缓存按 id 复用连接实例（见 pages/components/HomeCommon.ets）。
+ */
 @ObservedV2
 export class ConfigManagerImpl {
     private configPathBase: string = '/data/storage/el2/base/files/' + CONFIG_FILES_PATH_PREFIX;
-    @Trace private groups: Map<string, IGroup> = new Map();
-    @Trace private connections: Map<string, Connection> = new Map();
-    @Trace private wgSettings: WireGuardSettings = new WireGuardSettings();
+    // id 生成器注入给模型：界面上要不可猜的随机串，ConfigModel.test.ets 里要给确定序列。
+    private model: ConfigModel = new ConfigModel(generateRandomString);
     private listeners: ConfigChangeListener[] = [];
 
     constructor() {
@@ -86,16 +53,20 @@ export class ConfigManagerImpl {
         }
     }
 
-    public get allGroups() {
-        return this.groups;
+    public get allGroups(): Map<string, IGroup> {
+        return this.model.allGroups;
     }
 
     public get wireGuard(): WireGuardSettings {
-        return this.wgSettings;
+        return this.model.wireGuard;
     }
 
     public getConnection(connId: string): Connection | undefined {
-        return this.connections.get(connId);
+        return this.model.getConnection(connId);
+    }
+
+    public getGroupOfConnection(connId: string): IGroup | undefined {
+        return this.model.getGroupOfConnection(connId);
     }
 
     private safeMkdir(path: string) {
@@ -109,8 +80,17 @@ export class ConfigManagerImpl {
         }
     }
 
+    /**
+     * 配置目录里的相对路径全部来自 ConfigModel 用的那套词汇（GROUPS_FILE / SETTINGS_FILE /
+     * connectionConfigPath），这里只负责拼到绝对路径。原先 ConfigManager 自己又拼了一遍
+     * connections/<id>.json，两处不同源就是"备份读不到配置"的入口。
+     */
+    private absolutePath(relativePath: string): string {
+        return this.configPathBase + '/' + relativePath;
+    }
+
     private get connectionsDir(): string {
-        return this.configPathBase + '/' + CONNECTIONS_DIR;
+        return this.absolutePath(CONNECTIONS_DIR);
     }
 
     /** 配置目录的绝对路径，备份/还原在这里读写配置文件。 */
@@ -135,24 +115,10 @@ export class ConfigManagerImpl {
         this.safeMkdir(this.configPathBase);
         this.safeMkdir(this.connectionsDir);
 
-        let root = await this.loadConfigFromFile(Hv2rayConfigRoot, GROUPS_FILE);
-        if (root) {
-            for (let group of root.groups) {
-                this.groups.set(group.id, group);
-            }
-
-            for (let connection of root.connections) {
-                this.connections.set(connection.id, connection);
-            }
-        }
-
-        // settings.json 缺失或读不出时返回 undefined，这里保留内置默认值。
-        const wgSettings = await this.loadConfigFromFile(WireGuardSettings, SETTINGS_FILE);
-        if (wgSettings instanceof WireGuardSettings) {
-            this.wgSettings = wgSettings;
-        }
-
-        this.ensureDefaultGroups();
+        // 读的是正文，解析与推进内存归 model。
+        const groupsText = await this.readText(GROUPS_FILE);
+        const settingsText = await this.readText(SETTINGS_FILE);
+        this.model.ingestRecords(groupsText, settingsText);
     }
 
     /**
@@ -160,253 +126,117 @@ export class ConfigManagerImpl {
      * 并通知所有持有派生视图的界面重建。
      */
     public async reloadConfigurations(): Promise<void> {
-        this.groups.clear();
-        this.connections.clear();
-        this.wgSettings = new WireGuardSettings();
+        this.model.clear();
         await this.loadConfigurations();
         this.notifyChanged();
     }
 
-    private ensureDefaultGroups() {
-        // check if 'default' group exists
-        if (!this.groups.has('default')) {
-            const defaultGroup: IGroup = {
-                id: 'default',
-                name: 'Default',
-                connections: []
-            };
-
-            this.groups.set(defaultGroup.id, defaultGroup);
-        }
-
-        // check if 'subscription' group exists
-        if (!this.groups.has('subscription')) {
-            const subscriptionGroup: IGroup = {
-                id: 'subscription',
-                name: 'Subscription',
-                connections: []
-            };
-
-            this.groups.set(subscriptionGroup.id, subscriptionGroup);
-        }
-    }
-
-    public async addConnectionToGroup(connectionName: string, groupId: string, content: ConfigRoot) {
-        const group = this.groups.get(groupId);
-        if (!group) {
-            Logger.Error(TAG, `group ${groupId} does not exist`);
+    public async addConnectionToGroup(connectionName: string, groupId: string, content: ConfigRoot): Promise<void> {
+        const plan = this.model.planAddConnection(groupId, connectionName, content);
+        if (!plan.ok) {
             return;
         }
-        this.insertConnectionWithoutSave(group, connectionName, content);
-        await this.saveConfigurations();
+        await this.applyChanges(plan.changes);
         this.notifyChanged();
     }
 
     /**
-     * 建组。同名就复用已有的组——重复导入同一个机场包不该开出两个一样的分组。
-     * ssd:// 这类"一条链接一个分组"的格式需要它，之前只有私有的 ensureDefaultGroups。
+     * 建组。同名复用已有的组时不写盘也不通知——那一次调用没有改动任何东西。
      */
     public async createGroup(name: string): Promise<string> {
-        const trimmed = name.trim();
-        if (trimmed.length === 0) {
+        const plan = this.model.planCreateGroup(name);
+        if (plan.id.length === 0) {
             return '';
         }
-        for (const group of this.groups.values()) {
-            if (group.name === trimmed) {
-                return group.id;
-            }
+        if (!plan.created) {
+            return plan.id;
         }
-        const created: IGroup = { id: generateRandomString(), name: trimmed, connections: [] };
-        this.groups.set(created.id, created);
-        await this.saveConfigurations();
+        await this.applyChanges(plan.changes);
         this.notifyChanged();
-        return created.id;
+        return plan.id;
     }
 
     /**
-     * 批量导入（订阅、机场包）。两件事是逐条调用 addConnectionToGroup 做不到的：
-     *   1. 只写一次 groups.json——否则 N 条连接会把同一个文件重写 N 次；
-     *   2. 复用已有连接——先按名字命中，名字没中但 (协议, 地址, 端口) 命中就更新内容并改名。
-     *      对照 Qv2ray 更新订阅的策略：节点改名或换 IP 都不该丢掉这条连接的历史。
+     * 批量导入（订阅、机场包）：先一次性把该组的连接正文读出来交给 model 做匹配，
+     * 再按它给的写计划落盘。逐条调 addConnectionToGroup 做不到"只写一次 groups.json"。
      */
     public async importConnections(entries: IImportedConnection[], groupId: string): Promise<IImportSummary> {
-        const summary: IImportSummary = { created: 0, updated: 0, skipped: 0 };
-        const group = this.groups.get(groupId);
-        if (!group) {
-            Logger.Error(TAG, `cannot import into unknown group ${groupId}`);
-            summary.skipped = entries.length;
-            return summary;
+        const existingContents = await this.readGroupContents(groupId);
+        const plan = this.model.planImport(groupId, entries, existingContents);
+        if (!plan.ok) {
+            return plan.summary;
         }
-
-        for (const entry of entries) {
-            const existing = this.findConnectionByName(group, entry.name)
-                ?? await this.findConnectionByEndpoint(group, entry.content);
-            if (existing !== undefined) {
-                // 订阅里节点会改名，也常换 IP；两种情况都保留同一条连接
-                existing.name = entry.name;
-                await this.writeConnectionToFile(existing.id, entry.content);
-                summary.updated += 1;
-                continue;
-            }
-            this.insertConnectionWithoutSave(group, entry.name, entry.content);
-            summary.created += 1;
-        }
-
-        await this.saveConfigurations();
+        await this.applyChanges(plan.changes);
         this.notifyChanged();
-        return summary;
-    }
-
-    private insertConnectionWithoutSave(group: IGroup, connectionName: string, content: ConfigRoot): void {
-        const conn = new Connection();
-        conn.id = generateRandomString();
-        conn.name = connectionName;
-        this.connections.set(conn.id, conn);
-        group.connections.push(conn.id);
-        // 连接内容是各自的文件；groups.json 由调用方统一写一次
-        this.writeConnectionToFile(conn.id, content).catch((error: Error) => {
-            Logger.Error(TAG, `failed to write a connection file: ${error.message}`);
-        });
-    }
-
-    private findConnectionByName(group: IGroup, name: string): Connection | undefined {
-        const trimmed = name.trim();
-        if (trimmed.length === 0) {
-            return undefined;
-        }
-        for (const connId of group.connections) {
-            const conn = this.connections.get(connId);
-            if (conn !== undefined && conn.name === trimmed) {
-                return conn;
-            }
-        }
-        return undefined;
+        return plan.summary;
     }
 
     /**
-     * 按 (协议, 地址, 端口) 认同一条连接。要看每条连接的配置，所以只在按名字没命中时才做，
-     * 并且只扫本组的连接——一个订阅组通常就是几十个节点，代价可控。
+     * 读出某一组连接的正文。读不到的就不放进 Map——它的正文不可用，匹配只能当没有。
+     * 每组一次，取代原先"名字没中才边扫边读"（N 条订阅最坏 O(N²) 次打开文件）。
+     * 代价要说明白：按名字就能命中的常见情况原先一次都不读，现在每组读一次——
+     * 一个订阅组就是几十个几 KB 的文件，换来的是匹配与写盘调度无关，可以做。
      */
-    private async findConnectionByEndpoint(group: IGroup, probe: ConfigRoot): Promise<Connection | undefined> {
-        const probeKey = ConfigManagerImpl.endpointKeyOf(probe);
-        if (probeKey.length === 0) {
-            return undefined;
+    private async readGroupContents(groupId: string): Promise<Map<string, ConfigRoot>> {
+        const contents = new Map<string, ConfigRoot>();
+        const group = this.model.getGroup(groupId);
+        if (group === undefined) {
+            return contents;
         }
         for (const connId of group.connections) {
-            const conn = this.connections.get(connId);
-            if (conn === undefined) {
-                continue;
-            }
             const content = await this.loadConnectionFromFile(connId);
-            if (content !== undefined && ConfigManagerImpl.endpointKeyOf(content) === probeKey) {
-                return conn;
+            if (content !== undefined) {
+                contents.set(connId, content);
             }
         }
-        return undefined;
-    }
-
-    private static endpointKeyOf(content: ConfigRoot): string {
-        const outbounds = content.outbounds;
-        if (outbounds === undefined || outbounds.length === 0) {
-            return '';
-        }
-        const outbound = outbounds[0];
-        const settings = outbound.settings;
-        if (outbound.protocol === undefined || settings === undefined) {
-            return '';
-        }
-        const address = settings['address'];
-        const port = settings['port'];
-        if (typeof address !== 'string' || address.length === 0 || port === undefined) {
-            return '';
-        }
-        return outbound.protocol + '|' + address + '|' + port.toString();
-    }
-
-    public getGroupOfConnection(connId: string): IGroup | undefined {
-        for (const group of this.groups.values()) {
-            if (group.connections.includes(connId)) {
-                return group;
-            }
-        }
-        return undefined;
+        return contents;
     }
 
     public async removeConnection(connId: string): Promise<boolean> {
-        if (!this.connections.has(connId)) {
-            Logger.Error(TAG, `cannot remove unknown connection ${connId}`);
+        const plan = this.model.planRemove(connId);
+        if (!plan.ok) {
             return false;
         }
-
-        for (const group of this.groups.values()) {
-            const index = group.connections.indexOf(connId);
-            if (index >= 0) {
-                group.connections.splice(index, 1);
-            }
-        }
-        this.connections.delete(connId);
-
-        try {
-            await fs.unlink(this.connectionFilePath(connId));
-        } catch (error) {
-            Logger.Error(TAG, `failed to remove connection file: ${JSON.stringify(error)}`);
-        }
-
-        const persisted = await this.saveConfigurations();
+        const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;
     }
 
     public async renameConnection(connId: string, name: string): Promise<boolean> {
-        const trimmed = name.trim();
-        if (trimmed.length === 0) {
-            Logger.Error(TAG, `refusing to rename ${connId} to an empty name`);
+        const plan = this.model.planRename(connId, name);
+        if (!plan.ok) {
             return false;
         }
-
-        const conn = this.connections.get(connId);
-        if (!conn) {
-            Logger.Error(TAG, `cannot rename unknown connection ${connId}`);
-            return false;
-        }
-
-        conn.name = trimmed;
-        const persisted = await this.saveConfigurations();
+        const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;
     }
 
     public async moveConnection(connId: string, targetGroupId: string): Promise<boolean> {
-        const target = this.groups.get(targetGroupId);
-        if (!target || !this.connections.has(connId)) {
-            Logger.Error(TAG, `cannot move ${connId} to unknown group ${targetGroupId}`);
+        const plan = this.model.planMove(connId, targetGroupId);
+        if (!plan.ok) {
             return false;
         }
-
-        for (const group of this.groups.values()) {
-            const index = group.connections.indexOf(connId);
-            if (index >= 0) {
-                group.connections.splice(index, 1);
-            }
-        }
-        target.connections.push(connId);
-
-        const persisted = await this.saveConfigurations();
+        const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;
     }
 
     public async updateConnectionContent(connId: string, content: ConfigRoot): Promise<boolean> {
-        if (!this.connections.has(connId)) {
-            Logger.Error(TAG, `cannot update content of unknown connection ${connId}`);
+        const plan = this.model.planUpdateContent(connId, content);
+        if (!plan.ok) {
             return false;
         }
-
-        const persisted = await this.writeConnectionToFile(connId, content);
+        const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;
     }
 
+    /**
+     * 界面靠这里登记的监听重建派生视图（Home.refreshGroupRows）。注意 @Trace 不负责传播这些改动：
+     * 三个 Map 现在在 ConfigModel 里，界面对它们没有观测关系，只有 Connection 自己的 @Trace name
+     * 有作用（换实例的改动由这里通知）。新加一条改动配置的分支，别忘了调用 notifyChanged()。
+     */
     public onChanged(listener: ConfigChangeListener): void {
         this.listeners.push(listener);
     }
@@ -424,45 +254,64 @@ export class ConfigManagerImpl {
         }
     }
 
-    private async loadConfigFromFile<T>(ctor: Ctor<T>, fileName: string): Promise<T | undefined> {
-        return await loadFromFile(ctor, this.configPathBase + '/' + fileName);
+    private readText(relativePath: string): Promise<string | undefined> {
+        return readFullFile(this.absolutePath(relativePath));
     }
 
-    public async writeConfigToFile<T>(t: T, fileName: string): Promise<boolean> {
-        return await saveToFile(t, this.configPathBase + '/' + fileName);
-    }
+    /**
+     * 执行写计划：先删后写。删除失败只记日志，不影响返回的布尔——原先 removeConnection 的返回值
+     * 就只来自 groups.json 是否写成功。写失败同样只记日志，但会让布尔变成 false，由调用方决定
+     * 要不要提示。顺序上连接正文在 groups.json 之前，索引写成功时它指向的文件已经在磁盘上了。
+     */
+    private async applyChanges(changes: IConfigChanges): Promise<boolean> {
+        for (const relativePath of changes.deletes) {
+            try {
+                await fs.unlink(this.absolutePath(relativePath));
+            } catch (error) {
+                Logger.Error(TAG, `failed to remove configuration file: ${JSON.stringify(error)}`);
+            }
+        }
 
-    private connectionFilePath(connId: string): string {
-        return this.connectionsDir + '/' + connId + '.json';
+        let persisted = true;
+        for (const write of changes.writes) {
+            if (!await writeTextFile(write.content, this.absolutePath(write.path))) {
+                Logger.Error(TAG, `failed to write configuration file '${write.path}'`);
+                persisted = false;
+            }
+        }
+        return persisted;
     }
 
     public async loadConnectionFromFile(connId: string): Promise<ConfigRoot | undefined> {
-        return await loadFromFile(ConfigRoot, this.connectionFilePath(connId));
-    }
-
-    private async writeConnectionToFile(connId: string, content: ConfigRoot): Promise<boolean> {
-        return await saveToFile(content, this.connectionFilePath(connId));
+        const relativePath = connectionConfigPath(connId);
+        const text = await this.readText(relativePath);
+        return parseRecordText(ConfigRoot, text, this.absolutePath(relativePath));
     }
 
     public async saveConfigurations(): Promise<boolean> {
         Logger.Info(TAG, `saveConfigurations in`)
-        let root = new Hv2rayConfigRoot();
-        root.groups = Array.from(this.groups.values());
-        root.connections = Array.from(this.connections.values());
-        return await this.writeConfigToFile(root, GROUPS_FILE);
+        return await this.applyChanges({ writes: [this.model.renderGroupsRecord()], deletes: [] });
     }
 
     public async saveWireGuardSettings(settings: WireGuardSettings): Promise<boolean> {
         Logger.Info(TAG, `saveWireGuardSettings in`)
-        const written = await this.writeConfigToFile(settings, SETTINGS_FILE);
+        const written = await this.applyChanges({ writes: [this.model.renderSettingsRecord(settings)], deletes: [] });
         if (!written) {
             Logger.Error(TAG, `failed to persist ${SETTINGS_FILE}, keeping previous settings`);
             return false;
         }
-        this.wgSettings = settings;
+        this.model.setWireGuard(settings);
         return true;
     }
 }
 
+function generateRandomString(length: number = 16) {
+    const characters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+    let result = '';
+    for (let i = 0; i < length; i++) {
+        result += characters.charAt(Math.floor(Math.random() * characters.length));
+    }
+    return result;
+}
 
 export const ConfigManager = new ConfigManagerImpl();

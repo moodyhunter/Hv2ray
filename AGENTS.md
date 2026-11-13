@@ -18,8 +18,12 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
    `entry/src/main/ets/vpn/VCoreManager.ets`（调用方）。
    载荷的字段只定义在 `core/vpnlaunch/LaunchModel.ets` 的 `ILaunchPayload`，
    `VCoreManager.StartVCoreParams` 是它的别名——加参数改这一处就够了，不用再动界面。
-3. **改配置模型 = 改磁盘格式。** `groups.json`、`connections/<id>.json`、`settings.json` 同时被
-   `core/config/ConfigManager.ets`、`core/config/Generation.ets` 和备份还原模块
+3. **改配置模型 = 改磁盘格式。** `groups.json`、`connections/<id>.json`、`settings.json` 的**解析与渲染
+   只在 `core/config/ConfigModel.ets` 一处**（`parseRecordText` / `renderGroupsRecord` /
+   `renderSettingsRecord` / `renderConnectionRecord`）；文件名与相对路径的词汇只在
+   `core/backup/BackupModel.ets`（`GROUPS_FILE` / `SETTINGS_FILE` / `connectionConfigPath`）——
+   备份侧的 `renderBackupConfigFiles` 是同一形状的第二个写入者，两处必须同源。落盘只在
+   `core/config/ConfigManager.ets`。同一批文件还被 `core/config/Generation.ets` 和备份还原模块
    （`core/backup/`，另有详细文档 `entry/src/main/ets/core/backup/README.md`）读写。
 
 ## 1. 环境准备
@@ -69,9 +73,15 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 （`util` / `hilog` / `fs` / `application`）。只是"纯"现在的理由是**决策与副作用分开、用例不用建 context
 或准备沙箱文件**，不再是"为了在无设备上跑"。
 
+`core/config/ConfigModel.ets` 是这条切法在配置侧的版本：它不 import `fs` / `application` / `BuildProfile`，
+也不 import `ConfigCommon.ets` 的读写函数——输入是摊平的文件正文，输出是 `{path, content}` 写计划。
+但它**保留 `Logger`**（以及经 `ISerializable` 传进来的 hilog）：那里的标准是"用例不用建 context、
+不准备沙箱文件"，不是零系统 API。`core/config/ConfigRecords.ts` 存 `IGroup` 等纯类型，理由与
+`WgParams.ts` 相同——纯层一 import 带 `fs` 的模块就破功。
+
 | 用例（都在 `entry/src/ohosTest/ets/test/`） | 覆盖的东西 | 要不要设备状态 |
 | --- | --- | --- |
-| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配 | 不要：不碰 fs、不建 context |
+| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets`、`ConfigModel.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配、配置模型的记录格式与增删改/导入匹配 | 不要：不碰 fs、不建 context |
 | `BackupStore.test.ets`、`ShareLinkDecode.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为 | 要：这两类只能在沙箱里验 |
 
 真机用例不许盖掉设备上现有的数据：走 `ConfigManager` 单例的那几步（`BackupStore.test.ets` 的导出/导入）
@@ -96,7 +106,10 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗）、`HomeListRow`、`HomeEditSheet`、`HomeCommon`（列表派生视图与行尺寸） |
 | `entry/src/main/ets/pages/Settings.ets` | WireGuard 参数、备份与还原入口 |
 | `entry/src/main/ets/pages/FilterListDemo.ets` | vendored `module_filter_list` 的 demo，不属于主功能 |
-| `entry/src/main/ets/core/config/ConfigManager.ets` | 配置目录读写、分组/连接 CRUD、变更通知（单例 `ConfigManager`）；`createGroup`/`importConnections` 是批量导入的入口（一次写盘 + 按名字或端点复用连接） |
+| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ `planCreateGroup`/`planImport`/`planRename`/`planMove`/`planRemove`/`planUpdateContent`/`planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords` + `parseRecordText`/`renderRecordText`/`endpointKeyOf`。id 由构造注入，用例给确定序列。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
+| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs`/`application`/`BuildProfile` 的**文件读写后端** + 单例 + 变更通知：定路径、读正文交给 model、把 model 的写计划落盘（先删后写）。公共 API 与拆分前一字不改；`createGroup`/`importConnections` 仍是批量导入的入口 |
+| `entry/src/main/ets/core/config/ConfigRecords.ts` | `IGroup`（就是 groups.json 里 `groups` 数组的元素）+ `IImportedConnection` / `IImportSummary`。必须放在纯 `.ts` 里，否则 `ConfigModel` 一 import `ConfigCommon.ets` 就把 `fs` 拖进来 |
+| `entry/src/main/ets/core/config/ConfigCommon.ets` | 只剩 `readFullFile` / `writeTextFile` 两个搬字节的函数（解析与渲染归 `ConfigModel`） |
 | `entry/src/main/ets/core/config/ConfigTags.ts` | 所有出站/入站 tag、stats 端口、geo 文件路径的单一来源。路由规则按 tag 指向出站，**这些值必须同源**：改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处） |
 | `entry/src/main/ets/core/config/Generation.ets` | `ConfigurationBuilder`：在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard。**纯**（不 import `hilog`/`fs`）：跳过了什么一律进 `builder.notes`，由调用方落日志 |
 | `entry/src/main/ets/core/config/WgParams.ts` | `IWgParams`（WireGuard 出站的参数形状）+ `parseCidr`。持久化类 `WgSettings.ets` 里的 `WireGuardSettings` implements 它；生成配置的一侧只认这个接口，这样 `Generation` 不会被 `ISerializable → hilog` 拖住 |
@@ -142,8 +155,10 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
   不进 UI——`Generation` 已经不写日志了，保持纯就是为了让这层决策和它的用例都不碰设备状态。
 
 ### 配置持久化
-`ConfigManager`（单例）持有 `<filesDir>/config/`（**debug 构建是 `config-debug/`**，由
-`ConfigManager.ets` 里的 `CONFIG_FILES_PATH_PREFIX = DEBUG ? ...` 决定）：
+`ConfigModel`（活状态与决策）+ `ConfigManager`（单例与文件读写后端）合起来持有 `<filesDir>/config/`
+（**debug 构建是 `config-debug/`**，由 `ConfigManager.ets` 里的 `CONFIG_FILES_PATH_PREFIX = DEBUG ? ...` 决定）。
+路径的相对部分只来自 `BackupModel` 的 `GROUPS_FILE` / `SETTINGS_FILE` / `connectionConfigPath`——
+`ConfigModel` 生成它们，`ConfigManager` 只拼到绝对路径（原先两边各拼了一遍 `connections/<id>.json`）：
 
 ```
 groups.json                # 分组 + 连接索引（id / name / metadata）
@@ -153,6 +168,10 @@ backup.json                # 备份模块写的自描述快照
 ```
 
 界面靠 `ConfigManager.onChanged(listener)` 刷新；`reloadConfigurations()` 会把磁盘内容推进内存。
+两条时序别混：`loadConfigurations()` 不通知、`reloadConfigurations()` 通知；`saveWireGuardSettings()`
+只在写成功后才推进内存（失败要留着旧值），所以渲染用的是传进来的那份而不是当前值。
+批量导入是"每组一次性读出正文 → `planImport` 匹配 → 一次写盘"，匹配只看内存里的
+`planned`（读出的正文 + 本次已计划正文），结果与写的调度无关——见第 8 节。
 
 ### 备份与还原
 两条入口（应用内导出/导入、系统级 `EntryBackupAbility`）共用 `BackupModel` 的格式与决策，细节、
@@ -194,9 +213,11 @@ backup.json                # 备份模块写的自描述快照
 2. native：同时检查 C++ 侧和 `Index.d.ts` 声明侧；`devecocli build` 会跑 CMake，缺 `core/` 产物时报的是环境问题。
 3. 用例：改动落在任何一层，先 `devecocli build --modules entry@ohosTest`（唯一的编译闸门——用例不参与
    `devecocli build`，写错了不会在这里之外的地方报出来），再 `hdc shell aa test -b me.moody.hv2ray
-   -m entry_test -s unittest OpenHarmonyTestRunner` 跑全部 5 个用例文件。
-4. 配置模型：同时验证持久化（`ConfigManager`）和运行期生成（`Generation`）两条路径；改备份格式时
-   `entry/src/ohosTest/ets/test/BackupModel.test.ets` 与 `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过。
+   -m entry_test -s unittest OpenHarmonyTestRunner` 跑全部 6 个用例文件。
+4. 配置模型：同时验证持久化（`ConfigModel` 的格式与决策 + `ConfigManager` 的读写）和运行期生成
+   （`Generation`）两条路径；改格式时 `entry/src/ohosTest/ets/test/ConfigModel.test.ets`（记录往返、
+   导入匹配、索引不变量）与 `entry/src/ohosTest/ets/test/BackupModel.test.ets`、
+   `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过——后两个才是磁盘落到真机上的守门人。
 5. 启动装配：改 `LaunchModel` / `Generation` 时 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` 要过——
    它钉住了占位符、与 `ConfigTags` 的同源关系、`LaunchMode` 决定的出站顺序和规则顺序。这层要保持不
    import 系统 API：一旦把 `fs`/`hilog` 引进来，这些用例就得先造 context 和沙箱文件才跑得动，等于失去意义。
@@ -207,3 +228,10 @@ backup.json                # 备份模块写的自描述快照
 ## 8. 已知可疑点（照实说明，不要顺手“规范化”）
 
 - `pages/FilterListDemo.ets` 与 `Settings.ets` 里的 `module_filter_list` 展示是 demo 残留，不是产品功能。
+- 配置的**写失败仍然只记日志、不上报**：`ConfigManager.applyChanges` 的布尔只来自 groups.json /
+  连接正文有没有写成功，删除失败连布尔都不影响（与拆分前一致）。所以还是可能出现
+  "groups.json 引用了一个不存在的连接文件"，由备份模块事后报成 `missing_connection_config`。
+  按决定保持原样，没有改成 issue 上报。
+- 拆分改掉的两处竞态，别当回归：插入连接的正文现在是**按序 await** 落盘（原先 fire-and-forget，
+  `notifyChanged()` 可能跑在文件存在之前）；同一次导入里重复端点的匹配只看内存 `planned`
+  （原先取决于那次没等到的写有没有完成，会偶发开出两条）。`ConfigModel.test.ets` 钉的是新语义。
