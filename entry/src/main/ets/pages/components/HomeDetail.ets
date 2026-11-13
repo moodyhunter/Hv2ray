@@ -1,7 +1,3 @@
-import { vpnExtension } from '@kit.NetworkKit';
-import { Want } from '@kit.AbilityKit';
-import fs from '@ohos.file.fs';
-import { BUNDLE_NAME } from 'BuildProfile';
 import { KernelEventType } from '../../utils/Common';
 import {
     GlobalKernelStatus,
@@ -10,16 +6,10 @@ import {
     kernelStatusLabel,
     prettyPrintBytes
 } from '../PageCommon';
-import { VCoreManager } from '../../vpn/VCoreManager';
 import { ConfigManager } from '../../core/config/ConfigManager';
 import { ConfigRoot } from '../../core/config/Config';
-import { ConfigurationBuilder } from '../../core/config/Generation';
-import {
-    DIRECT_OUTBOUND_TAG,
-    PROXY_OUTBOUND_TAG,
-    STATS_PORT_VALUE,
-} from '../../core/config/ConfigTags';
-import { stopKernel } from './HomeCommon';
+import { LaunchFailure, LaunchMode } from '../../core/vpnlaunch/LaunchModel';
+import { VpnLauncher } from '../../core/vpnlaunch/VpnLauncher';
 import Logger from '../../utils/Logging';
 
 const TAG = 'Hv2ray-HomePage';
@@ -51,7 +41,6 @@ struct SpeedStatsRow {
 
 @ObservedV2
 class ConnectionInfo {
-    public readonly config: ConfigRoot;
     @Trace connectionName: string;
     @Trace remoteHost: string = 'Unknown';
     @Trace remotePort: number = 0;
@@ -59,7 +48,6 @@ class ConnectionInfo {
     @Trace transport: string = 'unknown';
 
     constructor(connId: string, root: ConfigRoot) {
-        this.config = root;
         this.connectionName = ConfigManager.getConnection(connId)?.name ?? "<invalid>";
         if (root.outbounds && root.outbounds.length > 0) {
             const outbound = root.outbounds[0];
@@ -98,8 +86,6 @@ export struct HomeConnectionDetail {
     @Event onFullVpnChange: (isFullVpn: boolean) => void = (_isFullVpn: boolean): void => {
     };
     @Local connectionInfo: ConnectionInfo | undefined = undefined;
-    /** 选中了连接但读不出它的配置文件；不渲染，所以不是状态变量。 */
-    private configUnreadable: boolean = false;
 
     @Monitor('connectionIdValue')
     async onConnectionIdChanged() {
@@ -113,32 +99,31 @@ export struct HomeConnectionDetail {
     private async reloadConnectionInfo(): Promise<void> {
         if (this.connectionIdValue.length === 0) {
             this.connectionInfo = undefined;
-            this.configUnreadable = false;
             return;
         }
         this.connectionInfo = await ConnectionInfo.getConnectionInfo(this.connectionIdValue);
-        this.configUnreadable = this.connectionInfo === undefined;
     }
 
     private get kernelStatus(): KernelEventType {
         return GlobalKernelStatus.status;
     }
 
-    private getCurrentConfig(): string {
-        if (!this.connectionInfo) {
-            return '';
-        }
+    /** 这次点击要的生成模式。开关本身归宿主（见 isFullVpnValue 上的注释）。 */
+    private get launchMode(): LaunchMode {
+        return this.isFullVpnValue ? LaunchMode.FullVpn : LaunchMode.WgOnly;
+    }
 
-        const TUNFD_PLACEHOLDER = "<<FDXXX>>";
-        const generator = new ConfigurationBuilder(this.connectionInfo.config);
-        generator.addStatsApi();
-        generator.addHttpInbound();
-        generator.addTunInbound(TUNFD_PLACEHOLDER);
-        generator.addFreedomOutbound(!this.isFullVpnValue);
-        generator.addRules();
-        generator.addWireguard(ConfigManager.wireGuard);
-        const final = generator.build();
-        return JSON.stringify(final);
+    private async startKernel(): Promise<void> {
+        const outcome = await VpnLauncher.start(this.connectionIdValue, this.launchMode,
+            this.kernelStatus === KernelEventType.Started);
+        if (outcome.failure === undefined) {
+            return;
+        }
+        // 装配失败不会触发任何内核事件，必须在这里说明；缺的是哪一种要分开讲，
+        // 光说"启动失败"用户不知道该选连接还是该修配置。
+        await this.showNotice(outcome.failure === LaunchFailure.ConfigUnreadable
+            ? $r('app.string.err_config_unreadable')
+            : $r('app.string.err_no_connection_selected'));
     }
 
     private async showNotice(message: ResourceStr): Promise<void> {
@@ -148,67 +133,6 @@ export struct HomeConnectionDetail {
             .catch(() => {
                 Logger.Error(TAG, `show dialog failed!`);
             });
-    }
-
-    private async doStartKernel(config: string): Promise<void> {
-        const context = this.getUIContext()
-            .getHostContext()!;
-        const fileDir = context.getApplicationContext().filesDir;
-        Logger.Info(TAG, `fileDir: '${fileDir}'`);
-
-        fs.unlink(fileDir + '/' + 'error.log')
-            .catch((e: BusinessError) => {
-                Logger.Error(TAG, `failed to remove error.log:${JSON.stringify(e)}`);
-            });
-
-        fs.unlink(fileDir + '/' + 'access.log')
-            .catch((e: BusinessError) => {
-                Logger.Error(TAG, `failed to remove access.log:${JSON.stringify(e)}`);
-            });
-
-        let accessFile = await fs.open(fileDir + '/' + 'access.log', fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE)
-            .catch((e: BusinessError) => {
-                Logger.Error(TAG, `failed to create access.log:${JSON.stringify(e)}`);
-            });
-
-        let errorFile = await fs.open(fileDir + '/' + 'error.log', fs.OpenMode.READ_WRITE | fs.OpenMode.CREATE)
-            .catch((e: BusinessError) => {
-                Logger.Error(TAG, `failed to create access.log:${JSON.stringify(e)}`);
-            });
-
-        if (accessFile) {
-            fs.close(accessFile)
-                .catch(() => {
-                    Logger.Error(TAG, `failed to close access log`)
-                });
-        }
-        if (errorFile) {
-            fs.close(errorFile)
-                .catch(() => {
-                    Logger.Error(TAG, `failed to close error log`)
-                });
-        }
-
-        let params: VCoreManager.StartVCoreParams = {
-            config: config,
-            statsPort: STATS_PORT_VALUE,
-            directTag: DIRECT_OUTBOUND_TAG,
-            proxyTag: PROXY_OUTBOUND_TAG,
-        }
-        let want: Want = {
-            bundleName: BUNDLE_NAME,
-            abilityName: 'VpnAbility',
-            parameters: {
-                'params': JSON.stringify(params),
-            }
-        };
-
-        try {
-            await vpnExtension.startVpnExtensionAbility(want);
-        } catch (e) {
-            Logger.Error(TAG, `failed to start VpnAbility: ${JSON.stringify(e)}`);
-        }
-        Logger.Info(TAG, `onStart done`);
     }
 
     @Builder
@@ -275,34 +199,9 @@ export struct HomeConnectionDetail {
                     .width('100%')
                     .onClick(async () => {
                         Logger.Info(TAG, `onStart`);
-                        // 没有可用的连接配置时 getCurrentConfig 只会给出空串，内核接着报
-                        // "infra/conf/v5cfg: unable to load json > EOF"。先在这里挡住，
-                        // 也免得先停掉正在跑的会话、再去启动一个空配置。
-                        const config = this.getCurrentConfig();
-                        if (config.length === 0) {
-                            await this.showNotice(this.configUnreadable
-                                ? $r('app.string.err_config_unreadable')
-                                : $r('app.string.err_no_connection_selected'));
-                            return;
-                        }
-
-                        const currentStatus = this.kernelStatus;
-                        await vpnExtension.stopVpnExtensionAbility({
-                            bundleName: BUNDLE_NAME,
-                            abilityName: 'VpnAbility',
-                        })
-                            .catch(() => {
-                                Logger.Error(TAG, `failed to stop VpnAbility prior to start`)
-                            });
-
-                        if (currentStatus === KernelEventType.Started) {
-                            setTimeout(() => {
-                                this.doStartKernel(config);
-                            }, 500);
-                        } else {
-                            await this.doStartKernel(config);
-                        }
-
+                        // 装配、空配置的拦截、先停再起都在 VpnLauncher 里；这里只负责
+                        // 把"没起来"说清楚。
+                        await this.startKernel();
                     })
             }
 
@@ -316,7 +215,7 @@ export struct HomeConnectionDetail {
                         .padding(16)
                         .width('100%')
                         .onClick(async () => {
-                            await stopKernel();
+                            await VpnLauncher.stop();
                         })
                 }
             }

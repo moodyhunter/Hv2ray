@@ -7,6 +7,7 @@ import { KernelEventType, Stat } from '../utils/Common';
 import { CommonEventUtils } from '../utils/CommonEventUtils';
 import { BUNDLE_NAME } from 'BuildProfile';
 import { VCoreManager } from './VCoreManager';
+import { TUN_FD_PLACEHOLDER } from '../core/vpnlaunch/LaunchModel';
 
 const TAG = "Hv2ray-VpnAbility";
 const TUN_IP = "198.18.0.1";
@@ -60,7 +61,9 @@ export class VpnAbility extends VpnExtensionAbility {
 
             this.vpnConnection.protectProcessNet();
 
-            params.config = params.config.replace('<<FDXXX>>', 'fd:' + tunFd.toString());
+            // 占位符与写它的一侧同源（LaunchModel.TUN_FD_PLACEHOLDER）。之前两边各写了一遍
+            // 字面量，改一边就是静默的拿不到接口。
+            params.config = params.config.replace(TUN_FD_PLACEHOLDER, 'fd:' + tunFd.toString());
 
             if (VCoreManager.StartVCore(params)) {
                 Logger.Warn(TAG, `StartVCore succeeded`);

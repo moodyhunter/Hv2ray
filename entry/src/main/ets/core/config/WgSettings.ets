@@ -1,35 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { ISerializable } from "../common/ISerializable";
-import { CIDRObject } from "./Config";
-import { Utils } from "../../utils/Common";
-
-/**
- * Parses a CIDR notation ("100.64.0.0/10") into the config object used by
- * the WireGuard outbound. Returns undefined for anything malformed.
- */
-export function parseCidr(cidr: string): CIDRObject | undefined {
-    const separator = cidr.indexOf('/');
-    if (separator < 0) {
-        return undefined;
-    }
-
-    const ipAddr = cidr.substring(0, separator)
-        .trim();
-    const prefixText = cidr.substring(separator + 1)
-        .trim();
-    if (ipAddr.length === 0 || !Utils.isUnsignedDecimal(prefixText)) {
-        return undefined;
-    }
-
-    // A colon in the address is the only marker of an IPv6 prefix range here.
-    const maxPrefix = ipAddr.indexOf(':') >= 0 ? 128 : 32;
-    const prefix = parseInt(prefixText);
-    if (prefix > maxPrefix) {
-        return undefined;
-    }
-
-    return { ipAddr: ipAddr, prefix: prefix };
-}
+import { IWgParams } from "./WgParams";
 
 /**
  * User-editable WireGuard parameters, persisted in settings.json.
@@ -39,8 +10,9 @@ export function parseCidr(cidr: string): CIDRObject | undefined {
  * Keys, endpoints and addresses default to empty on purpose so that no
  * personal WireGuard information ends up in the source; they are filled in
  * the Settings page. Only protocol-neutral values keep a default.
+ * 字段形状由 WgParams.ts 的 IWgParams 定义——生成配置的一侧只认那个接口。
  */
-export class WireGuardSettings extends ISerializable {
+export class WireGuardSettings extends ISerializable implements IWgParams {
     privateKey: string = '';
     peerPublicKey: string = '';
     peerEndpoint: string = '';

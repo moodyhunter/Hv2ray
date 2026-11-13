@@ -13,9 +13,9 @@ import {
     GROUP_SECTION_SPACING,
     HomeConnectionRow,
     HomeGroupOption,
-    HomeGroupRow,
-    stopKernel
+    HomeGroupRow
 } from './components/HomeCommon';
+import { VpnLauncher } from '../core/vpnlaunch/VpnLauncher';
 import Logger from '../utils/Logging';
 
 const TAG = "Hv2ray-HomePage"
@@ -42,8 +42,9 @@ interface HomeDetailParam {
  * - 一行连接怎么画：components/HomeListRow.ets
  * - 详情区（状态、流量、启停）：components/HomeDetail.ets
  * - 编辑半模态的表单：components/HomeEditSheet.ets
- * - 派生视图类型、行尺寸、行菜单参数、停止内核：components/HomeCommon.ets
+ * - 派生视图类型、行尺寸、行菜单参数：components/HomeCommon.ets
  * 这里留下的是：数据到派生视图的推导、增删改与校验、导航与分栏。
+ * 起停内核不在这里，也不在 components/：入口调的是 core/vpnlaunch/VpnLauncher.ets。
  */
 @ComponentV2
 export struct Home {
@@ -62,7 +63,7 @@ export struct Home {
     async aboutToAppear() {
         CommonEventUtils.subscribeKernelEvent(async (kernelEvent: KernelEvent) => {
             if (kernelEvent.type === KernelEventType.Crashed) {
-                await stopKernel();
+                await VpnLauncher.stop();
                 // message 是分段后的错误内容，一段一行。内核没有给出任何一段时不能弹一个
                 // 没有内容的对话框，这种情况也要说明失败本身。
                 const detail = kernelEvent.message

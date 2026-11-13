@@ -1,7 +1,8 @@
 import Logger from '../utils/Logging';
 import { Utils } from '../utils/Common';
 import { ConfigManager } from '../core/config/ConfigManager';
-import { parseCidr, WireGuardSettings } from '../core/config/WgSettings';
+import { WireGuardSettings } from '../core/config/WgSettings';
+import { parseCidr } from '../core/config/WgParams';
 import { TUN_INTERFACE_MTU } from '../core/config/Generation';
 import { FilterListDemo } from './FilterListDemo';
 import { DEBUG } from 'BuildProfile';

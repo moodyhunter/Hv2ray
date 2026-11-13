@@ -1,15 +1,10 @@
 /**
  * Home 这一族页面（Home / HomeListRow / HomeDetail / HomeEditSheet）共用的东西：
- * 列表的派生视图类型、行与分组的尺寸、行菜单参数、以及两边都要用到的内核停止操作。
+ * 列表的派生视图类型、行与分组的尺寸、行菜单参数。
  * 不给其它页面用；其它页面的共用件在 PageCommon.ets。
+ * 起停内核不在这里：装配与副作用都在 core/vpnlaunch/ 下。
  */
-import { vpnExtension } from '@kit.NetworkKit';
-import { BUNDLE_NAME } from 'BuildProfile';
 import { Connection } from '../../core/config/Connection';
-import { VCoreManager } from '../../vpn/VCoreManager';
-import Logger from '../../utils/Logging';
-
-const TAG = 'Hv2ray-HomePage';
 
 /**
  * 行高与组头高度显式固定；HdsListItemCard 的 cardHeight 用同一个值。
@@ -47,16 +42,4 @@ export interface HomeGroupRow {
 export interface HomeGroupOption {
     id: string;
     name: string;
-}
-
-export async function stopKernel(): Promise<void> {
-    VCoreManager.StopVCore();
-    try {
-        await vpnExtension.stopVpnExtensionAbility({
-            bundleName: BUNDLE_NAME,
-            abilityName: 'VpnAbility',
-        });
-    } catch (error) {
-        Logger.Error(TAG, `failed to stop VpnAbility: ${JSON.stringify(error)}`);
-    }
 }

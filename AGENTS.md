@@ -16,6 +16,8 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
    `entry/src/main/cpp/types/libnative/Index.d.ts`（声明）、
    `entry/src/main/cpp/src/entry.cpp` 里的 `napi_property_descriptor desc[]`（注册）、
    `entry/src/main/ets/vpn/VCoreManager.ets`（调用方）。
+   载荷的字段只定义在 `core/vpnlaunch/LaunchModel.ets` 的 `ILaunchPayload`，
+   `VCoreManager.StartVCoreParams` 是它的别名——加参数改这一处就够了，不用再动界面。
 3. **改配置模型 = 改磁盘格式。** `groups.json`、`connections/<id>.json`、`settings.json` 同时被
    `core/config/ConfigManager.ets`、`core/config/Generation.ets` 和备份还原模块
    （`core/backup/`，另有详细文档 `entry/src/main/ets/core/backup/README.md`）读写。
@@ -55,15 +57,24 @@ devecocli run --module entry                     # 构建 + 安装 + 启动
 devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 ```
 
-测试（当前没有 `devecocli test` 子命令）。被测代码要能被 Local Test 覆盖，前提是该模块不 import 系统 API
-（`util` / `hilog` / `fs` 等）——`core/backup/BackupModel.ets` 和 `core/sharelink/LinkParsing.ets` 就是按这条切的。
+测试只有**一个层级**：全部用例都在 `entry/src/ohosTest/ets/test/`，编译走 `devecocli build --modules entry@ohosTest`，
+执行走 `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner`。
+原先 `entry/src/test/` 的 Local Test 层级已删除：那批用例需要命令行工具里有完整的 previewer 可执行文件，
+而本机 CLT 与 Harmonybrew 的 `ohos-sdk-previewer` 都只有元数据（`sdk/default/openharmony/previewer` 里只有
+`NOTICE.txt` + `oh-uni-package.json`），`hvigor test` 会在 `UnitTestArkTS` 编译通过后卡在 `spawn .../previewer/common/bin ENOENT`。
+`hdc` 要用 `/data/app/bin/hdc`——PATH 上 Harmonybrew 那个 3.2.0f 连 `list targets` 都不回显（`hdc.org` 的 3.1.0e 会正常给 `[Empty]`）。
 
-| 用例 | 位置 | 怎么跑 |
+代码的切法不变：`core/backup/BackupModel.ets`、`core/sharelink/LinkParsing.ets`、
+`core/vpnlaunch/LaunchModel.ets`（连同它调用的 `core/config/Generation.ets`）仍然不 import 系统 API
+（`util` / `hilog` / `fs` / `application`）。只是"纯"现在的理由是**决策与副作用分开、用例不用建 context
+或准备沙箱文件**，不再是"为了在无设备上跑"。
+
+| 用例（都在 `entry/src/ohosTest/ets/test/`） | 覆盖的东西 | 要不要设备状态 |
 | --- | --- | --- |
-| 纯逻辑 Local Test（不需要设备，不能用系统 API） | `entry/src/test/BackupModel.test.ets`、`entry/src/test/ShareLink.test.ets` | DevEco Studio，或 CLT 里的 `hvigorw test -p module=entry`（要 `DEVECO_SDK_HOME` 指向 CLT 的 sdk；跑测试需要 previewer 可执行文件，命令行工具只装了元数据时会失败，但 `UnitTestArkTS` 任务能验证编译） |
-| 真机沙箱端到端 | `entry/src/ohosTest/ets/test/BackupStore.test.ets`、`entry/src/ohosTest/ets/test/ShareLinkDecode.test.ets` | `devecocli build --modules entry@ohosTest` 出测试包，再 `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` |
+| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配 | 不要：不碰 fs、不建 context |
+| `BackupStore.test.ets`、`ShareLinkDecode.test.ets` | 真实配置目录读写、`@kit.ArkTS` 的 base64 行为 | 要：这两类只能在沙箱里验 |
 
-新增用例文件后要在 `entry/src/test/List.test.ets` 或 `entry/src/ohosTest/ets/test/List.test.ets` 里注册，否则不会被执行。
+新增用例文件后要在 `entry/src/ohosTest/ets/test/List.test.ets` 里注册，否则不会被执行。
 
 ## 3. 目录地图
 
@@ -75,13 +86,16 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/ets/entryability/EntryAbility.ets` | 冷启动：加载配置 → 保存 → `startBackgroundRunning`（taskKeeping + wantAgent 指向 VpnAbility） |
 | `entry/src/main/ets/pages/Index.ets` | Tabs 外壳：`Home` / `Configurations` / `Settings` |
 | `entry/src/main/ets/pages/Home.ets` | 分组+连接列表、导航分栏、增删改与校验 |
-| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（启停内核、组配置）、`HomeListRow`、`HomeEditSheet`、`HomeCommon` |
+| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗）、`HomeListRow`、`HomeEditSheet`、`HomeCommon`（列表派生视图与行尺寸） |
 | `entry/src/main/ets/pages/Settings.ets` | WireGuard 参数、备份与还原入口 |
 | `entry/src/main/ets/pages/FilterListDemo.ets` | vendored `module_filter_list` 的 demo，不属于主功能 |
 | `entry/src/main/ets/core/config/ConfigManager.ets` | 配置目录读写、分组/连接 CRUD、变更通知（单例 `ConfigManager`）；`createGroup`/`importConnections` 是批量导入的入口（一次写盘 + 按名字或端点复用连接） |
 | `entry/src/main/ets/core/config/ConfigTags.ts` | 所有出站/入站 tag、stats 端口、geo 文件路径的单一来源。路由规则按 tag 指向出站，**这些值必须同源**：改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处） |
-| `entry/src/main/ets/core/config/Generation.ets` | `ConfigurationBuilder`：在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard |
+| `entry/src/main/ets/core/config/Generation.ets` | `ConfigurationBuilder`：在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard。**纯**（不 import `hilog`/`fs`）：跳过了什么一律进 `builder.notes`，由调用方落日志 |
+| `entry/src/main/ets/core/config/WgParams.ts` | `IWgParams`（WireGuard 出站的参数形状）+ `parseCidr`。持久化类 `WgSettings.ets` 里的 `WireGuardSettings` implements 它；生成配置的一侧只认这个接口，这样 `Generation` 不会被 `ISerializable → hilog` 拖住 |
 | `entry/src/main/ets/core/config/Config.ts` / `ConfigDefs.ts` / `ConfigMetadataTypes.ts` | 内核配置的纯类型（`.ts`，无 UI、无系统 API） |
+| `entry/src/main/ets/core/vpnlaunch/LaunchModel.ets` | 启动内核的**全部决策**，纯逻辑：`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER`、`ILaunchPayload`、`LaunchFailure`、`assemble()`。用例在 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` |
+| `entry/src/main/ets/core/vpnlaunch/VpnLauncher.ets` | 起停内核的唯一副作用点：读连接文件、清 `access.log`/`error.log`、组 `Want`、调 `vpnExtension`、重启的 500ms 时序。`start()` 只返回 `LaunchFailure`，弹窗归界面 |
 | `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md` |
 | `entry/src/main/ets/core/sharelink/` | 分享链接导入：`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess`/`VMessUrl`/`VLESS`/`Shadowsocks`/`SocksHttp`/`SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util`/`hilog` 的边界，base64 由 `IBase64Codec` 注入） |
 | `entry/src/main/ets/vpn/VpnAbility.ets` | `VpnExtensionAbility`：建 TUN、替换 fd、起停内核、发内核事件 |
@@ -94,20 +108,31 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 ## 4. 关键流程（改之前先顺着走一遍）
 
 ### 启动 VPN
-`pages/components/HomeDetail.ets getCurrentConfig()`
-→ `ConfigurationBuilder`（`addStatsApi` / `addHttpInbound` / `addTunInbound("<<FDXXX>>")` /
-`addFreedomOutbound` / `addRules` / `addWireguard`）→ `JSON.stringify`
-→ 作为 `want.parameters['params']`（含 `statsPort: 18888`、`directTag: 'direct'`、`proxyTag: 'outbound'`）
+`pages/components/HomeDetail.ets` 的启动按钮
+→ `VpnLauncher.start(connId, LaunchMode, isRestarting)`（`core/vpnlaunch/VpnLauncher.ets`）
+→ `ConfigManager.loadConnectionFromFile()` → `LaunchModel.assemble(root, ConfigManager.wireGuard, mode)`
+→ `ConfigurationBuilder`（`addStatsApi` / `addHttpInbound` / `addTunInbound(TUN_FD_PLACEHOLDER)` /
+`addFreedomOutbound(mode === WgOnly)` / `addRules` / `addWireguard`）→ `JSON.stringify`
+→ 作为 `want.parameters['params']`（`ILaunchPayload`：`statsPort: 18888`、`directTag: 'direct'`、`proxyTag: 'outbound'`）
 → `vpnExtension.startVpnExtensionAbility()`
-→ `VpnAbility.doCreateVpn()` 建 TUN，把 `<<FDXXX>>` 替换成 `fd:<n>`
+→ `VpnAbility.doCreateVpn()` 建 TUN，把 `TUN_FD_PLACEHOLDER` 替换成 `fd:<n>`
 → `VCoreManager.StartVCore()` → `native.startVCore()`。
 
 要点：
-- `<<FDXXX>>` 这个占位符由 `HomeDetail.ets` 写入、`VpnAbility.ets` 替换，两边是一体的，改一处必须改另一处。
+- 界面只剩按钮和弹窗：`VpnLauncher.start()` 用 `LaunchFailure` 说明缺了什么，`HomeDetail` 按它选
+  `err_no_connection_selected` / `err_config_unreadable`。生成规则、want 参数、停止与重启的 500ms
+  延时都在 `core/vpnlaunch/`，改这些不用碰组件——这条链仍然只有真机能验到底（第 7.6），
+  但装配的决策部分有 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` 兜着。
+- `TUN_FD_PLACEHOLDER`（值就是 `<<FDXXX>>`）由 `LaunchModel.ets` 定义，`VpnLauncher` 把它写进配置，
+  `VpnAbility.ets` 替换成 `fd:<n>`：三处同源。之前这个字面量在写入方和替换方各写了一遍。
+- 装配步骤的顺序不能重排：`addStatsApi` 与 `addWireguard` 往 `router.rule` 头部 `unshift`，
+  `addRules` 的两条 geo 直连规则在尾部 `push`——规则顺序就是匹配优先级。
 - `VpnAbility` 可能被系统按 wantAgent 重新拉起，`want.parameters` 是空的；空配置必须直接报错，不能交给内核
   （内核只会回 `infra/conf/v5cfg: unable to load json > EOF`）。
 - 内核错误通过 `KernelEventType.Crashed` 事件传给 Home 页弹窗，**每个 Crashed 事件对应一个弹窗**：
   发空 message 就会有一个空白对话框。失败路径上不要补发多余的 Crashed 事件。
+- `ConfigurationBuilder.notes`（WG 未配置、CIDR 非法、取值被折叠）只由 `VpnLauncher` 落日志，
+  不进 UI——`Generation` 已经不写日志了，保持纯就是为了让这层决策和它的用例都不碰设备状态。
 
 ### 配置持久化
 `ConfigManager`（单例）持有 `<filesDir>/config/`（**debug 构建是 `config-debug/`**，由
@@ -149,7 +174,8 @@ backup.json                # 备份模块写的自描述快照
 - **不要破坏 ArkTS/native 契约**：参数个数与顺序、返回形状、事件 payload 三处同步改。
 - **不要随手改 `entry/src/main/module.json5` 的 ability / extensionAbilities / 权限 / backgroundModes**，
   它们决定 VPN 能否起来（`INTERNET`、`KEEP_BACKGROUND_RUNNING`、`WINDOW_TOPMOST`、`taskKeeping`）。
-- `Home.ets`、`pages/components/HomeDetail.ets`、`core/config/Generation.ets` 直接决定 VPN 启动与路由行为，
+- `core/vpnlaunch/`（`LaunchModel` 决策 + `VpnLauncher` 副作用）、`core/config/Generation.ets`、
+  `pages/components/HomeDetail.ets`、`Home.ets` 直接决定 VPN 启动与路由行为，
   改动要按第 4 节整条链验证，不要只看类型过没过。
 - `3rdparty/module_filter_list/` 是 vendored 第三方模块，不要顺手做全仓库风格改造。
 - 个人的 WireGuard 私钥/端点/地址不要写进源码：模型默认空值，真值在 Settings 页填入并持久化到
@@ -159,10 +185,17 @@ backup.json                # 备份模块写的自描述快照
 
 1. ArkTS：`devecocli check lint <改动的目录>` → `devecocli build`（编译期能抓到类型与资源引用问题）。
 2. native：同时检查 C++ 侧和 `Index.d.ts` 声明侧；`devecocli build` 会跑 CMake，缺 `core/` 产物时报的是环境问题。
-3. 配置模型：同时验证持久化（`ConfigManager`）和运行期生成（`Generation`）两条路径；改备份格式时
-   `entry/src/test/BackupModel.test.ets` 与 `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过。
-4. VPN：必须验真实设备上的 启动 / 停止 / 内核报错 三条路径（`devecocli run` + `devecocli log --crash`），
-   静态检查不能替代它——这是本仓库唯一没有自动化覆盖的关键面，说不清就明说没验。
+3. 用例：改动落在任何一层，先 `devecocli build --modules entry@ohosTest`（唯一的编译闸门——用例不参与
+   `devecocli build`，写错了不会在这里之外的地方报出来），再 `hdc shell aa test -b me.moody.hv2ray
+   -m entry_test -s unittest OpenHarmonyTestRunner` 跑全部 5 个用例文件。
+4. 配置模型：同时验证持久化（`ConfigManager`）和运行期生成（`Generation`）两条路径；改备份格式时
+   `entry/src/ohosTest/ets/test/BackupModel.test.ets` 与 `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过。
+5. 启动装配：改 `LaunchModel` / `Generation` 时 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` 要过——
+   它钉住了占位符、与 `ConfigTags` 的同源关系、`LaunchMode` 决定的出站顺序和规则顺序。这层要保持不
+   import 系统 API：一旦把 `fs`/`hilog` 引进来，这些用例就得先造 context 和沙箱文件才跑得动，等于失去意义。
+6. VPN 运行时：必须验真实设备上的 启动 / 停止 / 内核报错 三条路径（`devecocli run` + `devecocli log --crash`），
+   静态检查不能替代它——装配的决策部分有用例兜着，但"内核真的起不起来"仍然没有自动化覆盖，
+   说不清就明说没验。
 
 ## 8. 已知可疑点（照实说明，不要顺手“规范化”）
 

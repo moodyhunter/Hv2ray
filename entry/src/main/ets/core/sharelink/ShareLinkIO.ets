@@ -35,7 +35,7 @@ export function acceptLinks(connections: IShareLinkConnection[], notes: string[]
 
 /**
  * base64 能力注入：运行时用 @kit.ArkTS 的 util（见 ShareLinkSupport.ets），
- * Local Test 用纯 JS 实现。这样解析器整体没有系统 API，能在没有设备的情况下被测到。
+ * 用例里用纯 JS 实现。这样解析器整体没有系统 API，覆盖它不需要任何设备状态。
  */
 export interface IBase64Codec {
     decode(input: string): string | undefined;

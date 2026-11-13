@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 备份读写的真机（Instrument）用例：这里读写的是真实沙箱文件，所以放在 src/ohosTest。
- * 备份格式、数据修复、还原决策这些纯逻辑用例在 src/test/BackupModel.test.ets，
- * 它们不需要设备；这个文件只补上必须有文件系统的部分。
+ * 备份读写的真机（Instrument）用例：这里读写的是真实沙箱文件。
+ * 备份格式、数据修复、还原决策这些不依赖设备状态的用例在 BackupModel.test.ets，
+ * 这个文件只补上必须有文件系统的部分。
  */
 
 import { afterAll, beforeAll, describe, expect, it, TestType } from '@ohos/hypium';

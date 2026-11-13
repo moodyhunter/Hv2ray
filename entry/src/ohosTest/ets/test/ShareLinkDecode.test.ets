@@ -4,8 +4,8 @@
  * 分享链接解析的真机（Instrument）用例。
  *
  * 这里只测**必须**用设备的东西：运行时那个 base64（@kit.ArkTS 的 util）的行为。
- * 解析逻辑本身（分派、V5 映射、参数表、命名、notes）在 src/test/ShareLink.test.ets 里
- * 用注入的纯 JS codec 已经全量覆盖，不需要设备。
+ * 解析逻辑本身（分派、V5 映射、参数表、命名、notes）在 ShareLink.test.ets 里
+ * 用注入的纯 JS codec 已经全量覆盖。
  *
  * 之所以单独留这个文件：ArkTS 的 Base64Helper 与常见实现有一个差别——输入不是 4 的整数倍时
  * 它不报错，而是把余下的字符直接截掉。这个坑只在真机上会撞到，之前就是这样把

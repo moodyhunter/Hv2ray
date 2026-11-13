@@ -17,7 +17,8 @@
 
 `BackupModel.ets` 刻意不 import 任何系统 API（`fs` / `hilog` / `application` / `BuildProfile`）。原因有两个：
 
-- Local Test（`entry/src/test/`）不支持系统 API，纯逻辑才能在 PC 上跑用例；
+- 用例（`../../../../ohosTest/ets/test/BackupModel.test.ets`）不用建 context、也不用准备沙箱文件，
+  它只调用这里的函数；系统 API 都在 `BackupStore.ets` 那一侧；
 - 应用内导出导入和系统级备份必须走同一份格式与决策，不能有第二套实现。
 
 `BuildProfile` 的 `VERSION_CODE` / `VERSION_NAME` 只在 `BackupStore.currentAppVersion()` 一处读取。
@@ -230,9 +231,14 @@ connections/aB3xK9qL.json
 
 ## 7. 用例位置
 
-| 位置 | 覆盖 | 怎么跑 |
+| 位置 | 覆盖 | 要不要设备状态 |
 | --- | --- | --- |
-| `../../../../test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑（不需要设备） | `hvigorw test -p module=entry`（需要完整 SDK，CLT 里缺本地测试运行时则只能编译） |
-| `../../../../ohosTest/ets/test/BackupStore.test.ets` | 真实沙箱文件的收集、快照写入、修复/保留/重置、以及经过 `ConfigManager` 的端到端导出导入 | 连上设备后 `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` |
+| `../../../../ohosTest/ets/test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑 | 不要：只调用 `BackupModel` 的函数 |
+| `../../../../ohosTest/ets/test/BackupStore.test.ets` | 真实沙箱文件的收集、快照写入、修复/保留/重置、以及经过 `ConfigManager` 的端到端导出导入 | 要 |
+
+两个文件都在测试模块里，跑法一样：`devecocli build --modules entry@ohosTest` 编译，
+`hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` 执行
+（`hdc` 用 `/data/app/bin/hdc`，PATH 上那个不回显）。都要注册进
+`entry/src/ohosTest/ets/test/List.test.ets`，否则不会被执行。
 
 改格式时两边都要过：新增 `version` 分支就补一条「过新/过旧」的用例，改修复规则就补对应的 `planBackupRestore` 用例。

@@ -10,15 +10,21 @@ import {
     TUN_INBOUND_TAG,
     WG_OUTBOUND_TAG,
 } from "./ConfigTags";
-import { parseCidr, WireGuardSettings } from "./WgSettings";
-import Logger from "../../utils/Logging";
-
-const TAG = 'config/Generation';
+import { IWgParams, parseCidr } from "./WgParams";
 
 export const TUN_INTERFACE_MTU = 1500;
 
+/**
+ * 在持久化的连接配置上追加运行期需要的入站/出站与规则。
+ *
+ * 这里不发日志：本文件必须保持纯（不 import hilog / fs / @kit.ArkTS），
+ * 生成结果才能在不碰设备状态的情况下被 entry/src/ohosTest/ets/test/LaunchPlan.test.ets 覆盖。
+ * 跳过或忽略了什么一律进 notes，由调用方（core/vpnlaunch/VpnLauncher.ets）落日志。
+ */
 export class ConfigurationBuilder {
     private configRoot: Required<ConfigRoot>;
+    /** 生成过程中折叠或丢弃的东西，措辞与 sharelink 的 notes 一致。 */
+    public readonly notes: string[] = [];
 
     constructor(input: ConfigRoot) {
         // structuredClone 在本工程 SDK 的 ArkTS 里不存在（Cannot find name 'structuredClone'），
@@ -148,12 +154,12 @@ export class ConfigurationBuilder {
         });
     }
 
-    addWireguard(wg: WireGuardSettings): void {
+    addWireguard(wg: IWgParams): void {
         if (wg.privateKey.length === 0 || wg.peerPublicKey.length === 0
             || wg.peerEndpoint.length === 0 || wg.localIp.length === 0) {
             // WireGuard is not configured yet; handing the kernel an empty key or
             // endpoint would fail when the outbound starts.
-            Logger.Warn(TAG, `WireGuard settings incomplete, skipping ${WG_OUTBOUND_TAG}`);
+            this.notes.push(`WireGuard 参数不完整，已跳过 ${WG_OUTBOUND_TAG}`);
             return;
         }
 
@@ -161,14 +167,14 @@ export class ConfigurationBuilder {
         for (const route of wg.routes) {
             const cidr = parseCidr(route);
             if (cidr === undefined) {
-                Logger.Error(TAG, `invalid CIDR '${route}', ignored`);
+                this.notes.push(`路由 "${route}" 不是合法的 CIDR，已忽略`);
                 continue;
             }
             CIDRs.push(cidr);
         }
         if (CIDRs.length === 0) {
             // Without routes there is nothing to steer into the WireGuard outbound.
-            Logger.Warn(TAG, `no valid WireGuard route configured, skipping wg-outbound`);
+            this.notes.push(`没有可用的 WireGuard 路由，已跳过 ${WG_OUTBOUND_TAG}`);
             return;
         }
 
@@ -208,7 +214,7 @@ export class ConfigurationBuilder {
             filePath: ''
         };
         this.configRoot.router.rule.unshift({
-            'inboundTag': ['tun'],
+            inboundTag: [TUN_INBOUND_TAG],
             tag: WG_OUTBOUND_TAG,
             geoip: [gepIp]
         })

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 分享链接解析的 Local Test 用例（不需要设备）。
+ * 分享链接解析的用例（纯逻辑，不依赖设备状态）。
  *
  * 这一层能纯跑起来的前提是 base64 由调用方注入：解析器只依赖 IBase64Codec，
  * 运行时用的是 @kit.ArkTS 的 util（见 ShareLinkSupport.ets），这里用下面的纯 JS 实现。
  * 真机侧的 base64 行为（尤其是"输入不是 4 的整数倍会被截断"）只能在
- * src/ohosTest/ets/test/ShareLinkDecode.test.ets 里验证。
+ * ShareLinkDecode.test.ets 里验证。
  *
  * 断言的是最容易出错的两处：分派判定（谁认领、哪些故意不认领）与
  * 链接参数 → 本工程 jsonv5 形状的映射（含"字段没有落点"必须回传 notes）。
@@ -34,9 +34,9 @@ import {
     requireEndpoint,
     resolveTransport,
     splitUuidAlterId,
-} from '../main/ets/core/sharelink/LinkParsing';
-import { IBase64Codec, IShareLinkDecodeResult } from '../main/ets/core/sharelink/ShareLinkIO';
-import { createShareLinkImporters, decodeWithImporters } from '../main/ets/core/sharelink/ShareLinkRegistry';
+} from '../../../main/ets/core/sharelink/LinkParsing';
+import { IBase64Codec, IShareLinkDecodeResult } from '../../../main/ets/core/sharelink/ShareLinkIO';
+import { createShareLinkImporters, decodeWithImporters } from '../../../main/ets/core/sharelink/ShareLinkRegistry';
 
 // ---------------------------------------------------------------- 测试用的纯 JS base64
 

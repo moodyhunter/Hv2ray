@@ -3,8 +3,8 @@ import { PROXY_OUTBOUND_TAG } from '../config/ConfigTags';
 
 /**
  * 分享链接的解析层，只有字符串与对象操作：刻意不 import 任何系统 API（util / hilog），
- * 这样 src/test 下的 Local Test（无设备）能直接覆盖它——包括 V5 映射规则，
- * 而那正是本工程最容易出错的地方。base64 与日志在 ShareLinkSupport.ets。
+ * 这样解析规则——包括本工程最容易出错的 V5 映射——能被用例直接覆盖，不用准备任何设备状态。
+ * base64 与日志在 ShareLinkSupport.ets。
  *
  * 各协议的 importer 只负责"读自己那种链接"，公共部分（分派判定、端点校验、取值白名单、
  * 参数名映射、transport → V5 streamSettings 的映射、Outbound 骨架、命名兜底）都在这个文件里，
@@ -347,7 +347,7 @@ export function resolveTransport(raw: string | undefined, notes: LinkNotes): str
 
 /**
  * 没有文档依据的传输要在导入时说明，而不是让配置带着一个没人验证过的取值进内核。
- * 这里也是"只有真机能验证"的清单来源（AGENTS.md 第 7.4 条）。
+ * 这里也是"只有真机能验证"的清单来源（AGENTS.md 第 7 节"VPN 运行时"那条）。
  */
 export function transportCaveat(name: string): string | undefined {
     for (const spec of TRANSPORT_SPECS) {

@@ -1,14 +1,14 @@
 import native from 'libnative.so';
 import { KernelEventType } from '../utils/Common';
 import { CommonEventUtils } from '../utils/CommonEventUtils';
+import { ILaunchPayload } from '../core/vpnlaunch/LaunchModel';
 
 export namespace VCoreManager {
-    export interface StartVCoreParams {
-        config: string;
-        statsPort: number;
-        directTag: string;
-        proxyTag: string;
-    }
+    /**
+     * 载荷的形状只在 core/vpnlaunch/LaunchModel.ets 定义一次：写它的是 VpnLauncher，
+     * 读它的是 VpnAbility，字段名与顺序就是下面 native.startVCore 的四个参数。
+     */
+    export type StartVCoreParams = ILaunchPayload;
     export function StartVCore(params: StartVCoreParams): boolean {
         try {
             native.startVCore(params.config, params.statsPort, params.directTag, params.proxyTag);

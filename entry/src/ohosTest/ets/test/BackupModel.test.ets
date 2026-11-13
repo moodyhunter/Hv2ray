@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 备份格式、数据修复和还原决策的 Local Test 用例。
+ * 备份格式、数据修复和还原决策的用例。
  *
- * 放在 src/test 而不是 src/ohosTest：BackupModel 不碰任何系统 API，这些用例不需要
- * 设备。真实读写配置目录的部分在 src/ohosTest/ets/test/BackupStore.test.ets。
+ * BackupModel 不碰任何系统 API，所以这些用例不依赖任何设备状态——文件在这里只是
+ * 为了和其它用例一起被 `aa test` 跑起来。真实读写配置目录的部分在 BackupStore.test.ets。
  */
 
 import { describe, expect, it, TestType } from '@ohos/hypium';
@@ -32,7 +32,7 @@ import {
     renderBackupConfigFiles,
     SETTINGS_FILE,
     suggestBackupFileName
-} from '../main/ets/core/backup/BackupModel';
+} from '../../../main/ets/core/backup/BackupModel';
 
 function sampleSettings(): object {
     const settings: object = new Object();

@@ -4,7 +4,8 @@
  * 备份/还原的文件结构与全部纯逻辑。
  *
  * 这个文件刻意不 import 任何系统 API（fs / hilog / application / BuildProfile）：
- * - Local Test 不支持系统 API，纯逻辑才能在 PC 上直接跑用例；
+ * - 格式与决策规则能被用例直接覆盖，不用建 context、不用准备沙箱文件
+ *   （用例在 entry/src/ohosTest/ets/test/BackupModel.test.ets）；
  * - 应用内的导出导入和系统级 BackupExtensionAbility 共用同一套格式、校验与决策规则。
  * 读写文件的部分在 core/backup/BackupStore.ets，它只搬运这里定义的数据。
  */
