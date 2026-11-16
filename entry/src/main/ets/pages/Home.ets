@@ -1,6 +1,6 @@
 import { KernelEvent, KernelEventType, Utils } from '../utils/Common';
 import { CommonEventUtils } from '../utils/CommonEventUtils';
-import { GlobalKernelStatus, kernelStatusColor, kernelStatusLabel } from './PageCommon';
+import { GlobalKernelStatus, kernelStatusColor, kernelStatusLabel, textOfResource } from './PageCommon';
 import { ConfigManager, ConfigChangeListener } from '../core/config/ConfigManager';
 import { StreamObject } from '../core/config/Config';
 import { JsonObject } from '../core/config/ConfigDefs';
@@ -268,15 +268,8 @@ export struct Home {
     }
 
     private textOf(name: Resource): string {
-        try {
-            return this.getUIContext()
-                .getHostContext()!
-                .resourceManager
-                .getStringSync(name.id);
-        } catch (error) {
-            Logger.Error(TAG, `failed to load resource ${name.id}: ${JSON.stringify(error)}`);
-            return '';
-        }
+        // 实现挪到 components/HomeCommon.ets 的 textOfResource：分组管理页也要同一份（吞异常的方式必须一致）。
+        return textOfResource(TAG, this.getUIContext(), name);
     }
 
     private async showFormError(message: ResourceStr): Promise<void> {

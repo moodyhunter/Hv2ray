@@ -1,5 +1,6 @@
 import { KernelEvent, KernelEventType, Stat } from "../utils/Common";
 import { CommonEventUtils } from "../utils/CommonEventUtils";
+import Logger from "../utils/Logging";
 
 export function prettyPrintBytes(bytes: number): string {
     if (bytes === 0) {
@@ -70,6 +71,37 @@ export class GuiKernelStatusObject {
 
 let kernelStatusObject = new GuiKernelStatusObject();
 export { kernelStatusObject as GlobalKernelStatus };
+
+/**
+ * 取资源里的文案，用于"标签 + 值"这种拼出来的字符串（列表里的一行、弹窗标题）。
+ * 直接给 $r 拼不上变量。Home、分组管理页、订阅页都要这一步，所以放页面共用件这里一份，
+ * 三处各写一遍的话连"取不到时返回空串"这个行为都会漂。
+ */
+export function textOfResource(tag: string, uiContext: UIContext, name: Resource): string {
+    try {
+        return uiContext
+            .getHostContext()!
+            .resourceManager
+            .getStringSync(name.id);
+    } catch (error) {
+        Logger.Error(tag, `failed to load resource ${name.id}: ${JSON.stringify(error)}`);
+        return '';
+    }
+}
+
+/**
+ * 时间戳 → 可排序、不依赖区域设置的短文本。不用 toLocaleString：它在不同语言下形状不同，
+ * 用户没法据此判断先后，也没法在报告里对着看。0 或负数返回空串（"从没发生过"不显示日期）。
+ */
+export function formatEpochMs(millis: number): string {
+    if (millis <= 0) {
+        return '';
+    }
+    const at = new Date(millis);
+    const pad = (value: number): string => (value < 10 ? `0${value}` : `${value}`);
+    return `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())} ` +
+        `${pad(at.getHours())}:${pad(at.getMinutes())}`;
+}
 
 export function kernelStatusColor(status: KernelEventType): ResourceColor {
     switch (status) {
