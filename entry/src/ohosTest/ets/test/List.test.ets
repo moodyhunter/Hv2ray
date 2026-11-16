@@ -6,6 +6,7 @@ import launchPlanTest from './LaunchPlan.test';
 import runtimeSupportTest from './RuntimeSupport.test';
 import shareLinkDecodeTest from './ShareLinkDecode.test';
 import shareLinkTest from './ShareLink.test';
+import subscriptionModelTest from './SubscriptionModel.test';
 
 export default function testsuite() {
   backupModelTest();
@@ -16,4 +17,5 @@ export default function testsuite() {
   runtimeSupportTest();
   shareLinkDecodeTest();
   shareLinkTest();
+  subscriptionModelTest();
 }
