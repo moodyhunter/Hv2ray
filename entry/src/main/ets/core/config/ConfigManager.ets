@@ -4,6 +4,7 @@ import Logger from "../../utils/Logging";
 import fs from '@ohos.file.fs';
 import {
     CONNECTIONS_DIR,
+    CONNECTIONS_INDEX_FILE,
     connectionConfigPath,
     connectionIdOfConfigPath,
     GROUPS_FILE,
@@ -70,7 +71,7 @@ export class ConfigManagerImpl {
     private listeners: ConfigChangeListener[] = [];
     /**
      * 每条连接的族属（connId → 'IPv4' / 'IPv6' / 空串）。它是从 connections/<id>.json 里算出来的
-     * 派生值，**不落盘**：groups.json 里不加字段，备份格式也不动，所以还原之后只能重算。
+     * 派生值，**不落盘**：groups.json 与 connections.json 里都不加字段，备份格式也不动，所以还原之后只能重算。
      * 失效规则只有一条：正文被写进来就跟着更新（正文就在手上，删条目等于下一次白读一遍盘）、
      * 正文被删掉就清条目、loadConfigurations / reloadConfigurations 让磁盘重新成为准时整片清空。
      * 只改名字、归属、订阅槽的改动不动正文，因此也不动这份缓存。
@@ -114,14 +115,16 @@ export class ConfigManagerImpl {
     }
 
     /**
-     * 配置目录里的相对路径全部来自 ConfigModel 用的那套词汇（GROUPS_FILE / SETTINGS_FILE /
-     * connectionConfigPath），这里只负责拼到绝对路径。原先 ConfigManager 自己又拼了一遍
+     * 配置目录里的相对路径全部来自 ConfigModel 用的那套词汇（GROUPS_FILE / CONNECTIONS_INDEX_FILE /
+     * SETTINGS_FILE / connectionConfigPath），这里只负责拼到绝对路径。原先 ConfigManager 自己又拼了一遍
      * connections/<id>.json，两处不同源就是"备份读不到配置"的入口。
      */
     private absolutePath(relativePath: string): string {
         return this.configPathBase + '/' + relativePath;
     }
 
+    /** 装连接正文的目录。名字与顶层那份连接索引 CONNECTIONS_INDEX_FILE（'connections.json'）只差一个字符，
+     * 两者不是同一个东西：这里读的是 connections/<id>.json，索引只是 id / name / metadata 那一层。 */
     private get connectionsDir(): string {
         return this.absolutePath(CONNECTIONS_DIR);
     }
@@ -133,7 +136,7 @@ export class ConfigManagerImpl {
 
     /**
      * 把配置目录指到别处，只给真机用例用：单例的路径在构造时就定成用户的配置目录了，
-     * 用例要是直接跑，就会在设备上盖掉现有的 groups.json / connections/。
+     * 用例要是直接跑，就会在设备上盖掉现有的 groups.json / connections.json / connections/。
      * 换完目录要自己调 reloadConfigurations()，让内存里的分组、连接和族属缓存都跟着新目录走。
      */
     public setConfigDirForTest(dir: string): void {
@@ -148,10 +151,12 @@ export class ConfigManagerImpl {
         this.safeMkdir(this.configPathBase);
         this.safeMkdir(this.connectionsDir);
 
-        // 读的是正文，解析与推进内存归 model。
+        // 读的是正文，解析与推进内存归 model。connections.json 是拆出来之后的索引，老配置里没有这份
+        // ——读不到就交 undefined，由 model 回退去读 groups.json 里那段 legacy 索引（两份解析彼此独立）。
         const groupsText = await this.readText(GROUPS_FILE);
         const settingsText = await this.readText(SETTINGS_FILE);
-        this.model.ingestRecords(groupsText, settingsText);
+        const connectionsIndexText = await this.readText(CONNECTIONS_INDEX_FILE);
+        this.model.ingestRecords(groupsText, settingsText, connectionsIndexText);
 
         // 族属缓存在这里作废：磁盘重新成为准，逐条重算是唯一能保证一致的做法。
         // 代价要说明白——清空之后列表上**先还是上一批连接的那些旧标记**（旧行实例还没被丢掉），
@@ -245,7 +250,8 @@ export class ConfigManagerImpl {
 
     /**
      * 批量导入（订阅、机场包）：先一次性把该组的连接正文读出来交给 model 做匹配，
-     * 再按它给的写计划落盘。逐条调 addConnectionToGroup 做不到"只写一次 groups.json"。
+     * 再按它给的写计划落盘。逐条调 addConnectionToGroup 做不到"只写一次索引（connections.json 与
+     * groups.json 各一份）"。
      * 时间戳在这里取（Date.now()）：model 不碰时钟，用例才能给确定值断言 subscription.updatedAt。
      */
     public async importConnections(entries: IImportedConnection[], groupId: string): Promise<IImportSummary> {
@@ -409,7 +415,8 @@ export class ConfigManagerImpl {
     /**
      * 执行写计划：先删后写。删除失败只记日志，不影响返回的布尔——原先 removeConnection 的返回值
      * 就只来自 groups.json 是否写成功。写失败同样只记日志，但会让布尔变成 false，由调用方决定
-     * 要不要提示。顺序上连接正文在 groups.json 之前，索引写成功时它指向的文件已经在磁盘上了。
+     * 要不要提示。顺序照 model 给的写计划走：连接正文 → connections.json → groups.json，
+     * 引用方永远最后写，所以索引写成功时它指向的文件已经在磁盘上了。
      */
     private async applyChanges(changes: IConfigChanges): Promise<boolean> {
         for (const relativePath of changes.deletes) {
@@ -436,9 +443,15 @@ export class ConfigManagerImpl {
         return parseRecordText(ConfigRoot, text, this.absolutePath(relativePath));
     }
 
+    /**
+     * 把内存里的两份索引落盘（connections.json 在前、groups.json 在后，顺序由 model 的
+     * renderIndexRecords 定义）。EntryAbility.onCreate 里 loadConfigurations 之后紧接着的就是这一步，
+     * 所以它同时**就是老格式 → 新格式的执行点**：冷启动把 groups.json 里那段 legacy 索引原样搬到
+     * connections.json，从此 groups.json 只剩 groups。没有独立的迁移器——读侧的回退通道本身就是迁移通道。
+     */
     public async saveConfigurations(): Promise<boolean> {
         Logger.Info(TAG, `saveConfigurations in`)
-        return await this.applyChanges({ writes: [this.model.renderGroupsRecord()], deletes: [] });
+        return await this.applyChanges({ writes: this.model.renderIndexRecords(), deletes: [] });
     }
 
     public async saveWireGuardSettings(settings: WireGuardSettings): Promise<boolean> {

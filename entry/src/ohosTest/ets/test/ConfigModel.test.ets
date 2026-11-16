@@ -9,13 +9,15 @@
  * 注意"纯"这里指用例不用准备设备状态；Logger 仍然在用（ISerializable 的日志保持原样），
  * hilog 在测试进程里本来就能跑。
  *
- * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、导入时"身份优先、名字其次"
- * 的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
+ * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、连接索引拆成 connections.json 之后
+ * 的**双读单写**（老格式里的 legacy 索引读得到、新索引优先、坏一份不带崩另一份）、导入时"身份优先、
+ * 名字其次"的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
  * id 用确定序列，否则新建连接的 id 没法断言。
  */
 
 import { describe, expect, it, TestType } from '@ohos/hypium';
-import { connectionConfigPath, GROUPS_FILE, SETTINGS_FILE } from '../../../main/ets/core/backup/BackupModel';
+import { connectionConfigPath, CONNECTIONS_INDEX_FILE, GROUPS_FILE,
+    SETTINGS_FILE } from '../../../main/ets/core/backup/BackupModel';
 import { ConfigRoot } from '../../../main/ets/core/config/Config';
 import {
     ConfigIdGenerator,
@@ -73,11 +75,29 @@ function emptyContents(): Map<string, ConfigRoot> {
  */
 const FIXED_IMPORT_AT = 1700000000000;
 
-/** 建一个 fresh 模型：默认组 + 订阅组都在，连接索引为空。 */
+/** 建一个 fresh 模型：默认组 + 订阅组都在，连接索引为空（三份正文都读不到）。 */
 function seededModel(): ConfigModel {
     const model = new ConfigModel(makeIdSequence());
-    model.ingestRecords(undefined, undefined);
+    model.ingestRecords(undefined, undefined, undefined);
     return model;
+}
+
+/**
+ * 夹具用的三份正文。members 是 groups 数组那一段，indexMembers 是连接索引那一段
+ * （元素形状就是 Connection.Serialize()：id / name / metadata）。
+ * 拆文件之前索引内联在 groups.json 里，拆出来之后是独立的 connections.json——两条读路都要有用例，
+ * 所以这里三种形状都给一份，别在用例里手写一遍拼接。
+ */
+function legacyGroupsText(members: string, indexMembers: string): string {
+    return '{"groups":' + members + ',"connections":' + indexMembers + '}';
+}
+
+function groupsTextOf(members: string): string {
+    return '{"groups":' + members + '}';
+}
+
+function connectionsIndexText(indexMembers: string): string {
+    return '{"connections":' + indexMembers + '}';
 }
 
 function writePaths(changes: IConfigChanges): string {
@@ -121,11 +141,24 @@ export default function configModelTest() {
             // 2 空格缩进与字段名是备份读的东西，变了就是整片 diff 变色 / 还原读不到。
             expect(text.startsWith('{\n  "groups": [\n')).assertTrue();
             expect(text.includes('"id": "default"')).assertTrue();
-            expect(text.includes('"id": "c1"')).assertTrue();
-            expect(text.includes('"name": "node-a"')).assertTrue();
-            expect(text.includes('"metadata": {}')).assertTrue();
-            // 连接正文走另一条：connections/<id>.json，与 BackupModel 同一个路径词汇。
-            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+            // 索引不再内联在 groups.json 里：groups.json 只有 groups，那条连接在 connections.json。
+            // 顶层那个键（缩进 2）才是索引；组里也有一个 connections 数组（成员 id），所以必须按层级判。
+            // 这一句钉的是"单写"这个决定（docs P1-8 (a)）——写回去就是双写，两份会漂。
+            expect(text.includes('"id": "c1"')).assertFalse();
+            expect(text.includes('\n  "connections":')).assertFalse();
+
+            const indexText = writeWith(plan.changes, CONNECTIONS_INDEX_FILE);
+            expect(indexText !== undefined).assertTrue();
+            if (indexText === undefined) {
+                return;
+            }
+            expect(indexText.startsWith('{\n  "connections": [\n')).assertTrue();
+            expect(indexText.includes('"id": "c1"')).assertTrue();
+            expect(indexText.includes('"name": "node-a"')).assertTrue();
+            expect(indexText.includes('"metadata": {}')).assertTrue();
+            // 写序：连接正文 → connections.json → groups.json（引用方永远最后写）。
+            expect(writePaths(plan.changes))
+                .assertEqual(`${connectionConfigPath('c1')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
             const connectionText = writeWith(plan.changes, connectionConfigPath('c1'));
             expect(connectionText !== undefined && connectionText.includes('"address": "a.example"')).assertTrue();
         });
@@ -134,22 +167,132 @@ export default function configModelTest() {
             const first = seededModel();
             const added = first.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
             const groupsText = writeWith(added.changes, GROUPS_FILE);
-            expect(groupsText !== undefined).assertTrue();
-            if (groupsText === undefined) {
+            const indexText = writeWith(added.changes, CONNECTIONS_INDEX_FILE);
+            expect(groupsText !== undefined && indexText !== undefined).assertTrue();
+            if (groupsText === undefined || indexText === undefined) {
                 return;
             }
 
             const second = new ConfigModel(makeIdSequence());
-            second.ingestRecords(groupsText, undefined);
+            second.ingestRecords(groupsText, undefined, indexText);
             expect(second.getConnection('c1')?.name).assertEqual('node-a');
             expect(memberIds(second, 'default')).assertEqual('c1');
             // 逐字往返：同一份数据再渲染一次必须还是那段文本，否则还原会越写越变。
+            // 拆成两份之后"逐字"这件事必须两份各自成立——索引挪了家，不能靠 groups.json 那份来对。
             expect(second.renderGroupsRecord().content).assertEqual(groupsText);
+            expect(second.renderConnectionsIndexRecord().content).assertEqual(indexText);
+        });
+
+        // ------------------------------------------------------------ 索引拆文件的读路（P1-0 / 迁移矩阵）
+
+        it('tolerates_a_groups_json_without_a_connections_section', TestType.FUNCTION, (): void => {
+            // 这就是 P1-0 那个坑，也是本包的头号风险：新格式的 groups.json 里没有 connections 段。
+            // 原先那行 input['connections'] as object[] 之后直接取 .length 会抛，而 parseRecordText
+            // 把异常吞成 undefined → 整份 groups.json 被判不可用 → seedDefaultGroups 补两个空组 →
+            // EntryAbility 紧接着的 saveConfigurations 把这份空配置写回磁盘：用户的分组在第二次启动时没了。
+            // 这条用例钉的就是"没有这一段也照常可用"。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["keep"],'
+                + '"subscription":{"address":"https://example.test/sub","updatedAt":12}},'
+                + '{"id":"mine","name":"Mine","connections":[]}]}', undefined, undefined);
+            const group = model.getGroup('default');
+            expect(group !== undefined).assertTrue();
+            if (group === undefined) {
+                return;
+            }
+            expect(group.name).assertEqual('Default');
+            expect(group.subscription.address).assertEqual('https://example.test/sub');
+            expect(model.getGroup('mine')?.name).assertEqual('Mine');
+            expect(memberIds(model, 'default')).assertEqual('keep');
+            // 索引没被这份文件带崩，但这里确实没有任何来源说得出这条连接——空索引 + 补上兜底组。
+            expect(model.allConnections.size).assertEqual(0);
+            expect(model.getGroup(SUBSCRIPTION_GROUP_ID) !== undefined).assertTrue();
+        });
+
+        it('tolerates_a_connections_section_that_is_not_an_array', TestType.FUNCTION, (): void => {
+            // 人手改过的文件写得出来这些形状；null 连 typeof 守卫都过不了，只有一处判据能全挡住。
+            const shapes: string[] = ['null', '{}', '"connections"', '7'];
+            for (const shape of shapes) {
+                const model = new ConfigModel(makeIdSequence());
+                model.ingestRecords(legacyGroupsText('[{"id":"default","name":"Default","connections":[]}]', shape),
+                    undefined, undefined);
+                expect(model.getGroup('default') !== undefined).assertTrue();
+                expect(model.allConnections.size).assertEqual(0);
+            }
+        });
+
+        it('reads_the_index_out_of_the_legacy_section', TestType.FUNCTION, (): void => {
+            // 只有老格式：索引完整读出来（读兼容是双读单写里的"双读"）。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["one","two"]}]',
+                '[{"id":"one","name":"n-one","metadata":{}},{"id":"two","name":"n-two","metadata":{}}]'),
+            undefined, undefined);
+            expect(model.allConnections.size).assertEqual(2);
+            expect(model.getConnection('one')?.name).assertEqual('n-one');
+            expect(model.getConnection('two')?.name).assertEqual('n-two');
+            expect(memberIds(model, 'default')).assertEqual('one,two');
+            // 老格式读进来，写出去就是新格式：顶层不再有 connections 这一段（按缩进判，组里那个
+            // 成员数组同名）。
+            const rendered = model.renderGroupsRecord().content;
+            expect(rendered.includes('\n  "connections":')).assertFalse();
+            expect(model.renderConnectionsIndexRecord().content.includes('"name": "n-one"')).assertTrue();
+        });
+
+        it('prefers_connections_json_when_both_indexes_are_present', TestType.FUNCTION, (): void => {
+            // 半迁移 / 手改：两份都有。规则是 connections.json 为准，legacy 只补它没有的 id。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["shared","only-legacy"]}]',
+                '[{"id":"shared","name":"from-groups","metadata":{}},'
+                + '{"id":"only-legacy","name":"legacy-only","metadata":{}}]'),
+            undefined, connectionsIndexText(
+                '[{"id":"shared","name":"from-index","metadata":{}},{"id":"only-index","name":"index-only","metadata":{}}]'));
+            expect(model.getConnection('shared')?.name).assertEqual('from-index');
+            expect(model.getConnection('only-index')?.name).assertEqual('index-only');
+            // legacy 里那份独有的 id 仍然补得进来：两份合并而不是二选一。
+            expect(model.getConnection('only-legacy')?.name).assertEqual('legacy-only');
+            expect(model.allConnections.size).assertEqual(3);
+        });
+
+        it('keeps_groups_usable_when_the_connections_index_is_broken', TestType.FUNCTION, (): void => {
+            // 坏一份不能带崩另一份：connections.json 是坏 JSON（人或同步写坏了一半）。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["one"]}]',
+                '[{"id":"one","name":"n-one","metadata":{}}]'),
+            undefined, '{ oops');
+            expect(model.getGroup('default')?.name).assertEqual('Default');
+            expect(model.allConnections.size).assertEqual(1);
+            expect(model.getConnection('one')?.name).assertEqual('n-one');
+        });
+
+        it('keeps_the_index_usable_when_groups_json_is_broken', TestType.FUNCTION, (): void => {
+            // 另一个方向：groups.json 读不出（这是既有语义，整份都不生效 + 补兜底组），
+            // 但 connections.json 那份索引照常可用——两份解析彼此独立。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{ oops', undefined,
+                connectionsIndexText('[{"id":"one","name":"n-one","metadata":{}}]'));
+            expect(model.allConnections.size).assertEqual(1);
+            expect(model.getConnection('one')?.name).assertEqual('n-one');
+            expect(Array.from(model.allGroups.keys()).join(',')).assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
+        });
+
+        it('indexes_the_two_files_in_the_order_the_disk_writes_them', TestType.FUNCTION, (): void => {
+            // 统一入口的写序：connections.json 在前、groups.json 在后；两处调用（建组只动 groups）
+            // 也必须带齐两份，漏一处就是"索引与组不同批写"。
+            const model = seededModel();
+            const created = model.planCreateGroup('Air');
+            expect(writePaths(created.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            const renamed = model.planRenameGroup(created.id, 'Air Port');
+            expect(writePaths(renamed.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            expect(model.renderIndexRecords()[0].path).assertEqual(CONNECTIONS_INDEX_FILE);
+            expect(model.renderIndexRecords()[1].path).assertEqual(GROUPS_FILE);
         });
 
         it('keeps_builtin_wireguard_defaults_when_settings_are_unreadable', TestType.FUNCTION, (): void => {
             const model = seededModel();
-            model.ingestRecords(undefined, 'not json');
+            model.ingestRecords(undefined, 'not json', undefined);
             expect(model.wireGuard.mtu).assertEqual(1420);
             expect(model.wireGuard.privateKey).assertEqual('');
 
@@ -167,7 +310,8 @@ export default function configModelTest() {
 
         it('reads_settings_json_into_the_wireguard_values', TestType.FUNCTION, (): void => {
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords(undefined, '{\n  "privateKey": "k",\n  "mtu": 1300,\n  "routes": ["100.64.0.0/10", ""]\n}');
+            model.ingestRecords(undefined, '{\n  "privateKey": "k",\n  "mtu": 1300,\n  "routes": ["100.64.0.0/10", ""]\n}',
+                undefined);
             expect(model.wireGuard.privateKey).assertEqual('k');
             expect(model.wireGuard.mtu).assertEqual(1300);
             // 空串被 doFill 丢掉，这是既有行为，钉住它别在重构里漂走。
@@ -182,7 +326,7 @@ export default function configModelTest() {
             // 那会顺着 IWgParams 流进 Generation，变成在 undefined 上取 .length 这种运行期错误。
             const model = new ConfigModel(makeIdSequence());
             model.ingestRecords(undefined, '{ "privateKey": 7, "peerPublicKey": null,'
-                + ' "peerEndpoint": true, "localIp": [], "mtu": "1420", "keepaliveInterval": null }');
+                + ' "peerEndpoint": true, "localIp": [], "mtu": "1420", "keepaliveInterval": null }', undefined);
             expect(model.wireGuard.privateKey).assertEqual('');
             expect(model.wireGuard.peerPublicKey).assertEqual('');
             expect(model.wireGuard.peerEndpoint).assertEqual('');
@@ -196,7 +340,7 @@ export default function configModelTest() {
             // 于是整份都不生效而不是留下半份（privateKey 也没进来）。这个语义要钉住：
             // 配置读盘只有"全有"和"全无"两种结果，没有中间态。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords(undefined, '{ "privateKey": "k", "routes": 7 }');
+            model.ingestRecords(undefined, '{ "privateKey": "k", "routes": 7 }', undefined);
             expect(model.wireGuard.privateKey).assertEqual('');
             expect(model.wireGuard.routes.length).assertEqual(0);
             expect(model.wireGuard.mtu).assertEqual(1420);
@@ -206,7 +350,7 @@ export default function configModelTest() {
 
         it('seeds_default_and_subscription_groups_only_once', TestType.FUNCTION, (): void => {
             const model = seededModel();
-            model.ingestRecords(undefined, undefined);
+            model.ingestRecords(undefined, undefined, undefined);
             // 用 ConfigRecords 里的常量而不是字面量：界面按同一批 id 判断"这个组不给删"，
             // 两边各写一遍字面量就没有任何机械保证了。
             expect(Array.from(model.allGroups.keys()).join(','))
@@ -219,7 +363,9 @@ export default function configModelTest() {
             const plan: IGroupPlan = model.planCreateGroup('  Air  ');
             expect(plan.id).assertEqual('c1');
             expect(plan.created).assertTrue();
-            expect(plan.changes.writes.length).assertEqual(1);
+            // 建组只改 groups.json，但写计划里必须同时带上 connections.json：两份索引不同批写，
+            // 中间被杀掉就留下"索引有了、组没了"或反之的半迁移状态。
+            expect(plan.changes.writes.length).assertEqual(2);
 
             // 名字存的是 trim 后的；再建一次同名应当复用，并且不产生第二次写盘。
             const again = model.planCreateGroup('Air');
@@ -248,7 +394,8 @@ export default function configModelTest() {
             // 同一条连接：换了内容、换了协议也还是它，历史不丢。
             expect(model.getConnection('c1') !== undefined).assertTrue();
             expect(memberIds(model, 'subscription')).assertEqual('c1');
-            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+            expect(writePaths(plan.changes))
+                .assertEqual(`${connectionConfigPath('c1')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
         });
 
         it('matches_by_endpoint_when_the_name_is_gone', TestType.FUNCTION, (): void => {
@@ -285,20 +432,32 @@ export default function configModelTest() {
                 emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(1);
             expect(model.getConnection('c1')?.name).assertEqual('node-new');
-            // 顺序也要钉：连接正文在前，索引在后。
-            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${GROUPS_FILE}`);
+            // 顺序也要钉：连接正文在前，然后是两份索引（connections.json → groups.json）。
+            expect(writePaths(plan.changes))
+                .assertEqual(`${connectionConfigPath('c1')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
         });
 
-        it('writes_groups_json_once_per_import', TestType.FUNCTION, (): void => {
+        it('writes_the_index_files_once_per_import', TestType.FUNCTION, (): void => {
             const model = seededModel();
             const plan = model.planImport('subscription',
                 [entryOf('n1', 'vmess', 'h1.example', 1), entryOf('n2', 'vmess', 'h2.example', 2),
                     entryOf('n3', 'vmess', 'h3.example', 3)], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(3);
-            // 逐条调用做不到这件事：同一个 groups.json 只该写一次。
+            // 逐条调用做不到这件事：同一个 groups.json 只该写一次——索引拆出来之后这条对
+            // connections.json 同样成立，一条也不能多写。
             const groupsWrites = plan.changes.writes.filter((write): boolean => write.path === GROUPS_FILE);
+            const indexWrites = plan.changes.writes
+                .filter((write): boolean => write.path === CONNECTIONS_INDEX_FILE);
             expect(groupsWrites.length).assertEqual(1);
-            expect(plan.changes.writes.length).assertEqual(4);
+            expect(indexWrites.length).assertEqual(1);
+            // 三条正文 + 两份索引。
+            expect(plan.changes.writes.length).assertEqual(5);
+            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')},${connectionConfigPath('c2')},`
+                + `${connectionConfigPath('c3')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            // 索引里三条都在，且带上了它们的名字。
+            const indexText = writeWith(plan.changes, CONNECTIONS_INDEX_FILE);
+            expect(indexText !== undefined && indexText.includes('"name": "n1"')).assertTrue();
+            expect(indexText !== undefined && indexText.includes('"name": "n3"')).assertTrue();
         });
 
         it('skips_everything_for_an_unknown_group', TestType.FUNCTION, (): void => {
@@ -500,9 +659,11 @@ export default function configModelTest() {
         it('removes_the_connection_from_every_group_that_lists_it', TestType.FUNCTION, (): void => {
             const model = new ConfigModel(makeIdSequence());
             // 一个连接被两个组引用（还原或坏数据都可能这样）：删除要把每个组里的引用都剔掉。
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["shared"]},'
-                + '{"id":"other","name":"Other","connections":["shared"]}],'
-                + '"connections":[{"id":"shared","name":"s","metadata":{}}]}', undefined);
+            // 这份夹具刻意还是老格式（索引内联在 groups.json 里）：删连接这条路上 legacy 也要走得通。
+            model.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["shared"]},'
+                + '{"id":"other","name":"Other","connections":["shared"]}]',
+                '[{"id":"shared","name":"s","metadata":{}}]'), undefined, undefined);
             expect(memberIds(model, 'default')).assertEqual('shared');
             expect(memberIds(model, 'other')).assertEqual('shared');
 
@@ -512,23 +673,28 @@ export default function configModelTest() {
             expect(memberIds(model, 'other')).assertEqual('');
             expect(model.getConnection('shared')).assertUndefined();
             expect(plan.changes.deletes.join(',')).assertEqual(`${connectionConfigPath('shared')}`);
-            expect(plan.changes.writes.length).assertEqual(1);
+            // 两份索引同批写（这条同时把 legacy 那份彻底搬到 connections.json）。
+            expect(plan.changes.writes.length).assertEqual(2);
+            expect(writePaths(plan.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            expect(plan.changes.writes[0].content.includes('"id": "shared"')).assertFalse();
 
             expect(model.planRemove('missing').ok).assertFalse();
         });
 
         it('moves_a_connection_into_the_target_group_only_once', TestType.FUNCTION, (): void => {
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["c"]},'
-                + '{"id":"other","name":"Other","connections":[]}],'
-                + '"connections":[{"id":"c","name":"n","metadata":{}}]}', undefined);
+            // 新格式的两份正文：索引在 connections.json 里。
+            model.ingestRecords(groupsTextOf(
+                '[{"id":"default","name":"Default","connections":["c"]},'
+                + '{"id":"other","name":"Other","connections":[]}]'), undefined,
+            connectionsIndexText('[{"id":"c","name":"n","metadata":{}}]'));
 
             const plan = model.planMove('c', 'other');
             expect(plan.ok).assertTrue();
             expect(memberIds(model, 'other')).assertEqual('c');
             expect(memberIds(model, 'default')).assertEqual('');
-            // 正文不动，只重写索引。
-            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+            // 正文不动，只重写索引——两份都重写。
+            expect(writePaths(plan.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
 
             expect(model.planMove('c', 'no-such-group').ok).assertFalse();
             expect(model.planMove('no-such-connection', 'default').ok).assertFalse();
@@ -546,7 +712,9 @@ export default function configModelTest() {
             const renamed = model.planRename('c1', '  node-b  ');
             expect(renamed.ok).assertTrue();
             expect(model.getConnection('c1')?.name).assertEqual('node-b');
-            expect(writePaths(renamed.changes)).assertEqual(`${GROUPS_FILE}`);
+            // 名字现在存在 connections.json 里：改名的写计划必须带上那一份（不带就是磁盘上还是旧名）。
+            expect(writePaths(renamed.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            expect(renamed.changes.writes[0].content.includes('"name": "node-b"')).assertTrue();
 
             expect(model.planRename('missing', 'x').ok).assertFalse();
         });
@@ -555,6 +723,7 @@ export default function configModelTest() {
             const model = seededModel();
             model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
             const plan = model.planUpdateContent('c1', rootOf('vless', 'b.example', 8443));
+            // 改正文不带索引：Phase 1 的索引里没有从正文派生的东西（派生 tag 是 Phase 2 的 R1）。
             expect(plan.ok).assertTrue();
             expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')}`);
             expect(model.planUpdateContent('missing', rootOf('vmess', 'h', 1)).ok).assertFalse();
@@ -570,7 +739,7 @@ export default function configModelTest() {
             model.clear();
             expect(model.allConnections.size).assertEqual(0);
             expect(model.allGroups.size).assertEqual(0);
-            model.ingestRecords(undefined, undefined);
+            model.ingestRecords(undefined, undefined, undefined);
             expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
         });
 
@@ -594,12 +763,16 @@ export default function configModelTest() {
             const created = first.planCreateGroup('Air Port');
             expect(created.id.length > 0).assertTrue();
             expect(first.planSetGroupSubscription(created.id, '  https://example.test/sub?token=1  ').ok).assertTrue();
+            // 带一条连接：订阅槽与索引现在分在两份文件里，逐字往返必须两份各自成立。
+            expect(first.planAddConnection(created.id, 'node-a', rootOf('vmess', 'a.example', 443)).ok).assertTrue();
 
             const text = first.renderGroupsRecord().content;
+            const indexText = first.renderConnectionsIndexRecord().content;
             expect(text.includes('"address": "https://example.test/sub?token=1"')).assertTrue();
+            expect(indexText.includes('"name": "node-a"')).assertTrue();
 
             const second = new ConfigModel(makeIdSequence());
-            second.ingestRecords(text, undefined);
+            second.ingestRecords(text, undefined, indexText);
             const restored = second.getGroup(created.id);
             expect(restored !== undefined).assertTrue();
             if (restored === undefined) {
@@ -609,15 +782,17 @@ export default function configModelTest() {
             expect(restored.subscription.address).assertEqual('https://example.test/sub?token=1');
             // 再渲染一次必须逐字一致：读—写这条路上不许有信息在中间被丢掉。
             expect(second.renderGroupsRecord().content).assertEqual(text);
+            expect(second.renderConnectionsIndexRecord().content).assertEqual(indexText);
+            // groups.json 里不再出现那段索引（双读单写：读回来也不会被写回去）。
+            expect(text.includes('\n  "connections":')).assertFalse();
         });
 
         it('normalizes_a_half_written_subscription_to_none', TestType.FUNCTION, (): void => {
             // groups.json 是人也能改的文件。只有 updatedAt、或 address 是空白，都当"没有订阅"——
             // 留着的话"是不是订阅组"就有第二个判据，正是 Qv2ray 里 isSubscription 与 address 各自漂的坑。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
-                + '"subscription":{"updatedAt":12}}],'
-                + '"connections":[]}', undefined);
+            model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":{"updatedAt":12}}]'), undefined, undefined);
             const group = model.getGroup('default');
             expect(group !== undefined).assertTrue();
             if (group === undefined) {
@@ -632,8 +807,8 @@ export default function configModelTest() {
             // 少一道 null 守卫就会在读盘时抛——而这条路是 EntryAbility.onCreate 直接 await 的，
             // 抛出去就是后面不再保存配置、也不申请长时任务。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
-                + '"subscription":null}],"connections":[]}', undefined);
+            model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":null}]'), undefined, undefined);
             const group = model.getGroup('default');
             expect(group !== undefined).assertTrue();
             if (group === undefined) {
@@ -649,9 +824,9 @@ export default function configModelTest() {
             // 只当"从没更新过"。这条判定与 BackupModel.parseSnapshotParts 用的是同一份
             // （ConfigRecords.readGroupSubscription），两处不许各写一遍。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
-                + '"subscription":{"address":"  https://example.test/sub?token=1  ","updatedAt":"1700000000000"}}],'
-                + '"connections":[]}', undefined);
+            model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":{"address":"  https://example.test/sub?token=1  ","updatedAt":"1700000000000"}}]'),
+            undefined, undefined);
             const group = model.getGroup(DEFAULT_GROUP_ID);
             expect(group !== undefined).assertTrue();
             if (group === undefined) {
@@ -692,8 +867,10 @@ export default function configModelTest() {
 
             const plan = model.planRenameGroup(created.id, '  New Name  ');
             expect(plan.ok).assertTrue();
-            // 只重写索引；名字以外的东西一样不动。
-            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+            // 组名只在 groups.json 里，但写计划必须两份索引齐带——"只带一份"就是半迁移的现场。
+            expect(writePaths(plan.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            expect(plan.changes.writes[1].content.includes('"name": "New Name"')).assertTrue();
+            expect(plan.changes.writes[0].content.includes('"name": "node-a"')).assertTrue();
             expect(model.planRenameGroup(created.id, '   ').ok).assertFalse();
             expect(model.planRenameGroup('no-such-group', 'x').ok).assertFalse();
 
@@ -731,12 +908,14 @@ export default function configModelTest() {
         it('removing_a_group_deletes_only_the_connections_it_last_owns', TestType.FUNCTION, (): void => {
             const model = new ConfigModel(makeIdSequence());
             // shared 被 default 和 doomed 同时引用；only-here 只在 doomed 里。
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["shared"]},'
+            // 夹具是老格式（索引内联）：删组这条路径要把读回来的 legacy 索引也一起带到 connections.json。
+            model.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["shared"]},'
                 + '{"id":"doomed","name":"Doomed","connections":["shared","only-here"],"subscription":'
                 + '{"address":"https://example.test/sub","updatedAt":12}},'
-                + '{"id":"subscription","name":"Subscription","connections":[]}],'
-                + '"connections":[{"id":"shared","name":"s","metadata":{}},'
-                + '{"id":"only-here","name":"o","metadata":{}}]}', undefined);
+                + '{"id":"subscription","name":"Subscription","connections":[]}]',
+                '[{"id":"shared","name":"s","metadata":{}},'
+                + '{"id":"only-here","name":"o","metadata":{}}]'), undefined, undefined);
             expect(model.allConnections.size).assertEqual(2);
 
             const plan = model.planRemoveGroup('doomed');
@@ -744,7 +923,10 @@ export default function configModelTest() {
             // 引用数是当场从 groups 里推的，不存计数器（Qv2ray 的 refCount 会漂）。
             expect(plan.removedConnections.join(',')).assertEqual('only-here');
             expect(plan.changes.deletes.join(',')).assertEqual(connectionConfigPath('only-here'));
-            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+            expect(writePaths(plan.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            // 删掉的那条从要写的索引里也没了：下次启动读不到它。
+            expect(plan.changes.writes[0].content.includes('"id": "only-here"')).assertFalse();
+            expect(plan.changes.writes[0].content.includes('"id": "shared"')).assertTrue();
             expect(model.allConnections.size).assertEqual(1);
             expect(model.getConnection('shared') !== undefined).assertTrue();
             expect(memberIds(model, 'default')).assertEqual('shared');
@@ -755,9 +937,10 @@ export default function configModelTest() {
             // 同一个组里重复列同一个 id 是坏数据（planRemove 那条用例见过这种形状），
             // 但不能因此多算一条删除、或者对同一个文件 unlink 两次——计数和日志都会失真。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[]},'
-                + '{"id":"twice","name":"Twice","connections":["x","x"]}],'
-                + '"connections":[{"id":"x","name":"x","metadata":{}}]}', undefined);
+            // 这一份用新格式：索引在 connections.json 里，groups.json 只有 groups。
+            model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":[]},'
+                + '{"id":"twice","name":"Twice","connections":["x","x"]}]'), undefined,
+            connectionsIndexText('[{"id":"x","name":"x","metadata":{}}]'));
 
             const plan = model.planRemoveGroup('twice');
             expect(plan.ok).assertTrue();

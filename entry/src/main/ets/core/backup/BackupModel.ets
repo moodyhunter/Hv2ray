@@ -29,6 +29,13 @@ export const CONSOLIDATED_BACKUP_FILE = 'backup.json';
 /** 运行期配置文件名，备份里的相对路径与之一致。 */
 export const GROUPS_FILE = 'groups.json';
 export const SETTINGS_FILE = 'settings.json';
+/**
+ * 连接索引（id / name / metadata）从 groups.json 里拆出来单独放的那一份；文件名词汇同样只在这一处。
+ * 它与下面的 CONNECTIONS_DIR = 'connections' 只差一个字符，看名字很容易以为是同一个东西：一个是顶层的
+ * 索引文件，一个是装连接正文的目录。connectionIdOfConfigPath 的前缀判定用的是 'connections/'（带斜杠），
+ * 所以它不会把这份文件误判成某条连接的正文——两处名字改任一处都要记得另一个的判定还成立。
+ */
+export const CONNECTIONS_INDEX_FILE = 'connections.json';
 export const CONNECTIONS_DIR = 'connections';
 /** 备份文件的扩展名。 */
 export const BACKUP_FILE_SUFFIX = '.json';
@@ -230,7 +237,9 @@ export function decodeBackupEnvelope(text: string): IBackupDecodeResult {
 
     let snapshot: IBackupSnapshot;
     try {
-        snapshot = parseSnapshotParts(snapshotRaw as object, issues);
+        // 备份信封的 snapshot 本来就把索引内联在同一份对象里（没有单独的 connections.json 这一层），
+        // 所以第二个入参传 undefined：走的就是 parseSnapshotParts 的"只有一份来源"分支，不需要特殊代码。
+        snapshot = parseSnapshotParts(snapshotRaw as object, undefined, issues);
     } catch (error) {
         return {
             envelope: undefined,
@@ -251,11 +260,16 @@ export function decodeBackupEnvelope(text: string): IBackupDecodeResult {
 /**
  * 解析 { groups, connections } 这一层。groups.json 的顶层形状和备份信封里的
  * snapshot 用的就是同一层，所以两条路径共用这个函数。
+ *
+ * 连接索引现在有两个来源，两个入参就是这两份正文（后一份读不到时传 undefined）：
+ * connections.json 为准，groups.json 里那段 legacy 索引只补前者没有的 id。规则本体在
+ * indexSourcesOf()，与 ConfigModel.ingestRecords 是同一条。
  */
-export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackupSnapshot {
+export function parseSnapshotParts(groupsRaw: object, connectionsRaw: object | undefined,
+    issues: IBackupIssue[]): IBackupSnapshot {
     const snapshot = emptyBackupSnapshot();
 
-    const groupList = asField(raw, 'groups') as object[];
+    const groupList = asField(groupsRaw, 'groups') as object[];
     const seenGroups = new Map<string, boolean>();
     if (typeof groupList === 'object') {
         for (let i = 0; i < groupList.length; i++) {
@@ -291,11 +305,15 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
         }
     }
 
-    const connectionList = asField(raw, 'connections') as object[];
-    const seenConnections = new Map<string, boolean>();
-    if (typeof connectionList === 'object') {
-        for (let i = 0; i < connectionList.length; i++) {
-            const item = connectionList[i] as object;
+    // 连接索引：按来源顺序读，前面的赢（见 indexSourcesOf）。跨来源的同 id 不报 duplicated_connection——
+    // 半迁移状态本来就有两份，ConfigModel 读盘也不为它报错。
+    const knownIds = new Map<string, boolean>();
+    const sources = indexSourcesOf(groupsRaw, connectionsRaw);
+    for (let source = 0; source < sources.length; source++) {
+        const entries = sources[source];
+        const seenConnections = new Map<string, boolean>();
+        for (let i = 0; i < entries.length; i++) {
+            const item = entries[i] as object;
             const id = readStringField(item, 'id');
             if (id.length === 0) {
                 issues.push(makeBackupIssue(BackupIssueCode.InvalidGroup, `connection #${i} has no id`, false));
@@ -307,6 +325,10 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
                 continue;
             }
             seenConnections.set(id, true);
+            if (knownIds.get(id) !== undefined) {
+                continue;
+            }
+            knownIds.set(id, true);
             const metadataRaw = asField(item, 'metadata');
             const configRaw = asField(item, 'config');
             const connection: IBackupConnection = {
@@ -315,7 +337,7 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
                 metadata: typeof metadataRaw === 'object' ? metadataRaw as object : new Object()
             };
             // 备份信封把连接配置内联在这里；配置目录里它另存一份独立文件，
-            // 由 collectBackupSnapshot 覆盖，不认 groups.json 里的那份残留。
+            // 由 collectBackupSnapshot 覆盖，不认索引里的那份残留。
             if (typeof configRaw === 'object') {
                 connection.config = configRaw as object;
             }
@@ -324,10 +346,6 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
     }
 
     // 分组引用了不存在的连接：去掉这个引用，其余数据照旧可用。
-    const knownIds = new Map<string, boolean>();
-    for (const connection of snapshot.connections) {
-        knownIds.set(connection.id, true);
-    }
     for (const group of snapshot.groups) {
         const kept: string[] = [];
         for (const connId of group.connections) {
@@ -341,19 +359,46 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
         group.connections = kept;
     }
 
-    const settingsRaw = asField(raw, 'settings');
+    const settingsRaw = asField(groupsRaw, 'settings');
     snapshot.settings = typeof settingsRaw === 'object' ? settingsRaw as object : new Object();
     return snapshot;
 }
 
-/** 把快照摊平成配置目录里的文件。config 缺失的连接不写文件。 */
+/**
+ * 连接索引的**来源顺序**（唯一一处）：第一个数组来自 connections.json，第二个来自 groups.json 里
+ * 那段 legacy 索引；只有后者时（老配置、老备份摊出来的文件、备份信封的 snapshot）就只有一个来源。
+ * 调用方按数组顺序读，后面的来源只补前面没有的 id。
+ *
+ * 这条规则与 ConfigModel.ingestRecords 是同一条：那边读配置目录，这里读快照摊出来的同一批文件。
+ * 两边规则写得不一样，就是"备份里没有的索引在配置目录里有"（或反过来）——还原后 groups.json 引用着
+ * 一份索引里没有的连接，界面上那条连接凭空没了。BackupModel 刻意不 import ConfigModel
+ * （不把自己的用例拖进 @ObservedV2 的活状态里），所以"同源"只能靠注释指向对方 + 两边各自的用例钉住。
+ */
+function indexSourcesOf(groupsRaw: object, connectionsRaw: object | undefined): object[][] {
+    const legacy = connectionEntriesOf(groupsRaw);
+    if (connectionsRaw === undefined) {
+        return [legacy];
+    }
+    return [connectionEntriesOf(connectionsRaw), legacy];
+}
+
+/** 一份顶层对象里的 connections 数组：缺失、不是对象、不是数组都当"这份索引是空的"，不抛。 */
+function connectionEntriesOf(raw: object): object[] {
+    const list = asField(raw, 'connections');
+    return typeof list === 'object' ? list as object[] : [];
+}
+
+/**
+ * 把快照摊平成配置目录里的文件。config 缺失的连接不写正文文件。
+ *
+ * 写序照 ConfigModel 那条不变量（docs §3 第 4 条）：连接正文 → connections.json → groups.json。
+ * groups.json 引用连接索引的 id，连接索引引用正文文件，所以引用方永远最后写——中途被杀掉最多留下
+ * 一份没人引用的正文（备份侧报 orphan_connection_config），不会留下引用了不存在东西的索引。
+ * settings.json 谁也不引用，放最前。
+ */
 export function renderBackupConfigFiles(snapshot: IBackupSnapshot): IBackupFileEntry[] {
     const files: IBackupFileEntry[] = [];
 
-    const root: object = new Object();
-    root['groups'] = snapshot.groups;
-    root['connections'] = snapshot.connections;
-    files.push({ path: GROUPS_FILE, content: JSON.stringify(root, undefined, 2) });
     files.push({ path: SETTINGS_FILE, content: JSON.stringify(snapshot.settings, undefined, 2) });
 
     for (const connection of snapshot.connections) {
@@ -362,6 +407,20 @@ export function renderBackupConfigFiles(snapshot: IBackupSnapshot): IBackupFileE
             files.push({ path: connectionConfigPath(connection.id), content: JSON.stringify(config, undefined, 2) });
         }
     }
+
+    // 连接索引写进它自己那份文件；groups.json 从这一版起只有 groups（读侧仍认那段 legacy，见 indexSourcesOf）。
+    // 条目里会多带一份 config（IBackupConnection 的完整形状）：这不影响正确性——ConfigModel 读索引用的
+    // Connection.Fill 只认 id / name / metadata，运行期正文始终从 connections/<id>.json 读，而
+    // collectBackupSnapshot 也只把内联那份当缓存（独立文件在就覆盖、不在就清空并报 missing_connection_config），
+    // 所以两个方向都稳定。保持写完整形状是为了不在这里再造一遍索引的字段表。
+    const indexRoot: object = new Object();
+    indexRoot['connections'] = snapshot.connections;
+    files.push({ path: CONNECTIONS_INDEX_FILE, content: JSON.stringify(indexRoot, undefined, 2) });
+
+    const groupsRoot: object = new Object();
+    groupsRoot['groups'] = snapshot.groups;
+    files.push({ path: GROUPS_FILE, content: JSON.stringify(groupsRoot, undefined, 2) });
+
     return files;
 }
 
@@ -370,12 +429,26 @@ export function collectBackupSnapshot(files: IBackupFileEntry[]): IBackupCollect
     const issues: IBackupIssue[] = [];
     let snapshot = emptyBackupSnapshot();
 
+    // 连接索引优先读独立那份文件。它**不存在不是错误**（老配置本来就没有，索引还在 groups.json 里），
+    // 所以这里不产生任何 issue；读不出（空文件 / 坏 JSON）才提醒一句，并且照样回落到 legacy 那一段——
+    // 坏掉的 connections.json 绝不能把 groups.json 一起废掉。
+    const indexFile = findFileEntry(files, CONNECTIONS_INDEX_FILE);
+    let indexRaw: object | undefined = undefined;
+    if (indexFile !== undefined) {
+        try {
+            indexRaw = JSON.parse(indexFile.content) as object;
+        } catch (error) {
+            issues.push(makeBackupIssue(BackupIssueCode.NotJson,
+                `${CONNECTIONS_INDEX_FILE} is not valid JSON, falling back to ${GROUPS_FILE}`, false));
+        }
+    }
+
     const groupsFile = findFileEntry(files, GROUPS_FILE);
     if (groupsFile === undefined) {
         issues.push(makeBackupIssue(BackupIssueCode.NoGroupsFile, `no ${GROUPS_FILE} to read from`, true));
     } else {
         try {
-            snapshot = parseSnapshotParts(JSON.parse(groupsFile.content) as object, issues);
+            snapshot = parseSnapshotParts(JSON.parse(groupsFile.content) as object, indexRaw, issues);
         } catch (error) {
             issues.push(makeBackupIssue(BackupIssueCode.NoGroupsFile, `${GROUPS_FILE} is not valid JSON`, true));
         }
@@ -401,14 +474,14 @@ export function collectBackupSnapshot(files: IBackupFileEntry[]): IBackupCollect
         }
         if (knownIds.get(connId) === undefined) {
             issues.push(makeBackupIssue(BackupIssueCode.OrphanConnectionConfig,
-                `${file.path} is not referenced by ${GROUPS_FILE}`, false));
+                `${file.path} is not referenced by ${CONNECTIONS_INDEX_FILE}`, false));
         }
     }
 
     for (const connection of snapshot.connections) {
         const configFile = findFileEntry(files, connectionConfigPath(connection.id));
         if (configFile === undefined) {
-            // groups.json 里可能留着上一次还原写进去的内联 config，独立文件不在就当没有。
+            // 索引里可能留着上一次还原写进去的内联 config，独立文件不在就当没有。
             connection.config = undefined;
             issues.push(makeBackupIssue(BackupIssueCode.MissingConnectionConfig,
                 `connection ${connection.id} has no configuration file`, false));

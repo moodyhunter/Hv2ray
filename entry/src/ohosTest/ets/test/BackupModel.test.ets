@@ -14,6 +14,7 @@ import {
     BackupRestoreAction,
     collectBackupSnapshot,
     CONSOLIDATED_BACKUP_FILE,
+    CONNECTIONS_INDEX_FILE,
     connectionConfigPath,
     connectionIdOfConfigPath,
     createBackupEnvelope,
@@ -24,6 +25,7 @@ import {
     hasIssueCode,
     IBackupAppVersion,
     IBackupEnvelope,
+    IBackupFileEntry,
     IBackupIssue,
     IBackupRestoreInput,
     IBackupSnapshot,
@@ -77,6 +79,27 @@ function encodedSample(): string {
 
 function groupsFileContent(groups: string, connections: string): string {
     return `{ "groups": ${groups}, "connections": ${connections} }`;
+}
+
+/**
+ * 新格式的 groups.json：只剩 groups。索引拆到 connections.json 之后，配置目录里长期就是这个形状，
+ * 所以"没有 legacy 段"必须处处读得通（isGroupsFileUsable 那侧的用例在 BackupStore.test.ets）。
+ */
+function groupsOnlyContent(groups: string): string {
+    return `{ "groups": ${groups} }`;
+}
+
+/** connections.json 的内容：拆出来之后的连接索引。 */
+function indexFileContent(connections: string): string {
+    return `{ "connections": ${connections} }`;
+}
+
+function parseOf(text: string): object {
+    return JSON.parse(text) as object;
+}
+
+function fileEntry(path: string, content: string): IBackupFileEntry {
+    return { path: path, content: content };
 }
 
 function planInput(envelope: IBackupEnvelope | undefined, issues: IBackupIssue[], sourceCode: number,
@@ -202,7 +225,7 @@ export default function backupModelTest() {
             const raw = JSON.parse(groupsFileContent(
                 '[{ "id": "default", "name": "Default", "connections": ["ghost", "ghost"] }]', '[]')) as object;
             const issues: IBackupIssue[] = [];
-            const snapshot = parseSnapshotParts(raw, issues);
+            const snapshot = parseSnapshotParts(raw, undefined, issues);
 
             expect(snapshot.groups.length).assertEqual(1);
             expect(snapshot.groups[0].connections.length).assertEqual(0);
@@ -217,7 +240,7 @@ export default function backupModelTest() {
                 '  { "name": "no id", "connections": [] }]',
                 '[{ "id": "c1", "name": "one" }, { "id": "c1", "name": "two" }]')) as object;
             const issues: IBackupIssue[] = [];
-            const snapshot = parseSnapshotParts(raw, issues);
+            const snapshot = parseSnapshotParts(raw, undefined, issues);
 
             expect(snapshot.groups.length).assertEqual(1);
             expect(snapshot.groups[0].name).assertEqual('first');
@@ -233,7 +256,8 @@ export default function backupModelTest() {
 
         it('tolerates_missing_lists_and_bad_field_types', TestType.FUNCTION, (): void => {
             const issues: IBackupIssue[] = [];
-            const snapshot = parseSnapshotParts(JSON.parse('{ "groups": 1, "connections": "x" }') as object, issues);
+            const snapshot = parseSnapshotParts(JSON.parse('{ "groups": 1, "connections": "x" }') as object,
+                undefined, issues);
 
             expect(snapshot.groups.length).assertEqual(0);
             expect(snapshot.connections.length).assertEqual(0);
@@ -246,7 +270,7 @@ export default function backupModelTest() {
             const raw = JSON.parse(groupsFileContent(
                 '[{ "id": "a", "name": "A", "connections": ["c1", "", 7, "c1"] }]',
                 '[{ "id": "c1", "name": "node-a" }]')) as object;
-            const snapshot = parseSnapshotParts(raw, []);
+            const snapshot = parseSnapshotParts(raw, undefined, []);
 
             expect(snapshot.groups[0].connections.length).assertEqual(1);
             expect(snapshot.groups[0].connections[0]).assertEqual('c1');
@@ -259,15 +283,115 @@ export default function backupModelTest() {
         });
     });
 
+    /**
+     * 连接索引的两个来源。这条规则与 ConfigModel.ingestRecords 是同一条（connections.json 为准，
+     * groups.json 里那段 legacy 只补缺失的 id）：两边写得不一样，就是备份里读不到用户已有的索引，
+     * 或反过来——还原后 groups.json 引用着一份索引里没有的连接。
+     */
+    describe('connectionIndexSourceTest', () => {
+        it('reads_an_old_format_index_inlined_in_the_groups_file', TestType.FUNCTION, (): void => {
+            // 老配置 / 老备份摊出来的文件：没有 connections.json，索引就在 groups.json 里。
+            const groups = parseOf(groupsFileContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1", "c2"] }]',
+                '[{ "id": "c1", "name": "node-1", "metadata": { "protocol": "vmess" } },'
+                + ' { "id": "c2", "name": "node-2" }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, undefined, issues);
+
+            expect(issues.length).assertEqual(0);
+            expect(snapshot.groups[0].connections.length).assertEqual(2);
+            expect(snapshot.connections.length).assertEqual(2);
+            expect(snapshot.connections[0].name).assertEqual('node-1');
+            const metadata = snapshot.connections[0].metadata as Record<string, string>;
+            expect(metadata['protocol']).assertEqual('vmess');
+        });
+
+        it('reads_a_new_format_index_from_the_second_argument', TestType.FUNCTION, (): void => {
+            // 新格式的 groups.json 里没有顶层 connections 段：这不影响它可用（P1-0 那个坑在备份侧的版本）。
+            const groups = parseOf(groupsOnlyContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1"] }]'));
+            const index = parseOf(indexFileContent('[{ "id": "c1", "name": "node-1", "metadata": {} }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, index, issues);
+
+            expect(issues.length).assertEqual(0);
+            expect(snapshot.groups.length).assertEqual(1);
+            // 索引读到了，组里的引用才不会被当成"未知连接"裁掉。
+            expect(snapshot.groups[0].connections[0]).assertEqual('c1');
+            expect(snapshot.connections.length).assertEqual(1);
+            expect(snapshot.connections[0].name).assertEqual('node-1');
+        });
+
+        it('prefers_the_index_file_and_only_fills_missing_ids_from_the_legacy_section', TestType.FUNCTION, (): void => {
+            // 两份都有（半迁移 / 人手改过）：同一条 id 以 connections.json 为准，legacy 只补它没有的。
+            const groups = parseOf(groupsFileContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1", "c2"] }]',
+                '[{ "id": "c1", "name": "stale-in-groups" }, { "id": "c2", "name": "legacy-only" }]'));
+            const index = parseOf(indexFileContent('[{ "id": "c1", "name": "from-connections-json" }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, index, issues);
+
+            expect(snapshot.connections.length).assertEqual(2);
+            expect(snapshot.connections[0].id).assertEqual('c1');
+            expect(snapshot.connections[0].name).assertEqual('from-connections-json');
+            // 顺序是"索引文件的顺序 + 只存在于 legacy 的那几条"：与读盘那条一致，往返不会把索引打乱。
+            expect(snapshot.connections[1].id).assertEqual('c2');
+            expect(snapshot.connections[1].name).assertEqual('legacy-only');
+            // 同一个 id 出现在两份文件里是半迁移状态的正常形状，不报 duplicated_connection，也不裁引用。
+            expect(hasIssueCode(issues, BackupIssueCode.DuplicatedConnection)).assertFalse();
+            expect(snapshot.groups[0].connections.length).assertEqual(2);
+        });
+
+        it('falls_back_to_the_legacy_section_when_the_index_has_no_list', TestType.FUNCTION, (): void => {
+            // 第二份读不出（字段缺失、不是数组）只影响它自己，groups.json 那一半照常可用。
+            const groups = parseOf(groupsFileContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1"] }]',
+                '[{ "id": "c1", "name": "node-1" }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, parseOf('{ "connections": "not a list" }'), issues);
+
+            expect(snapshot.groups.length).assertEqual(1);
+            expect(snapshot.connections.length).assertEqual(1);
+            expect(snapshot.connections[0].name).assertEqual('node-1');
+            expect(issues.length).assertEqual(0);
+        });
+
+        it('gives_an_empty_index_when_neither_source_has_one', TestType.FUNCTION, (): void => {
+            // 首次启动：两份都是空的。空索引不是错误，groups 仍要可用。
+            const groups = parseOf(groupsOnlyContent('[{ "id": "default", "name": "Default", "connections": [] }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, parseOf('{}'), issues);
+
+            expect(snapshot.groups.length).assertEqual(1);
+            expect(snapshot.connections.length).assertEqual(0);
+            expect(issues.length).assertEqual(0);
+        });
+    });
+
     describe('configFileMappingTest', () => {
-        it('renders_groups_settings_and_every_connection_config', TestType.FUNCTION, (): void => {
+        it('writes_the_index_to_connections_json_and_groups_json_groups_only', TestType.FUNCTION, (): void => {
             const files = renderBackupConfigFiles(sampleSnapshot());
 
-            expect(files.length).assertEqual(3);
-            expect(files[0].path).assertEqual(GROUPS_FILE);
-            expect(files[1].path).assertEqual(SETTINGS_FILE);
-            expect(files[2].path).assertEqual('connections/c1.json');
-            expect(files[2].path).assertEqual(connectionConfigPath('c1'));
+            // 写序与被引用关系一致（docs §3 第 4 条）：正文 → connections.json → groups.json；
+            // settings.json 谁也不引用，排最前。中途被杀掉只会留下没人引用的正文，不会留下指向空文件的索引。
+            expect(files.length).assertEqual(4);
+            expect(files[0].path).assertEqual(SETTINGS_FILE);
+            expect(files[1].path).assertEqual('connections/c1.json');
+            expect(files[1].path).assertEqual(connectionConfigPath('c1'));
+            expect(files[2].path).assertEqual(CONNECTIONS_INDEX_FILE);
+            expect(files[3].path).assertEqual(GROUPS_FILE);
+
+            // groups.json 里不再写顶层 connections 段：那是旧格式的索引，写回去就是两份会漂的数据。
+            const groupsRoot = JSON.parse(files[3].content) as Record<string, Object | undefined>;
+            expect(Array.isArray(groupsRoot['groups'])).assertTrue();
+            expect(groupsRoot['connections'] === undefined).assertTrue();
+
+            // 索引在 connections.json 里，形状就是 { connections: [...] }（ConfigModel 读的是同一份）。
+            const indexRoot = JSON.parse(files[2].content) as Record<string, Object>;
+            const entries = indexRoot['connections'] as object[];
+            expect(entries.length).assertEqual(1);
+            expect((entries[0] as Record<string, string>)['id']).assertEqual('c1');
+            expect((entries[0] as Record<string, string>)['name']).assertEqual('node-a');
         });
 
         it('does_not_write_a_config_file_for_a_connection_without_one', TestType.FUNCTION, (): void => {
@@ -275,7 +399,8 @@ export default function backupModelTest() {
             snapshot.groups.push({ id: 'default', name: 'Default', connections: ['c1'] });
             snapshot.connections.push({ id: 'c1', name: 'node-a', metadata: new Object() });
 
-            expect(renderBackupConfigFiles(snapshot).length).assertEqual(2);
+            // 没有正文文件也照样写索引：索引是"这条连接存在"的唯一依据，缺了它那条连接就没了。
+            expect(renderBackupConfigFiles(snapshot).length).assertEqual(3);
         });
 
         it('reads_back_what_it_rendered', TestType.FUNCTION, (): void => {
@@ -298,7 +423,8 @@ export default function backupModelTest() {
             // 重建对象、不是搬运：这里不显式把 subscription 读出来，还原一次备份就把用户的订阅地址丢了。
             const snapshot = parseSnapshotParts(JSON.parse(groupsFileContent(
                 '[{"id":"sub","name":"Sub","connections":[],"subscription":'
-                + '{"address":"https://example.test/sub","updatedAt":1700000000000}}]', '[]')) as object, []);
+                + '{"address":"https://example.test/sub","updatedAt":1700000000000}}]', '[]')) as object,
+                undefined, []);
 
             const subscription = snapshot.groups[0].subscription;
             expect(subscription !== undefined).assertTrue();
@@ -315,7 +441,8 @@ export default function backupModelTest() {
             // 只有 updatedAt、没有 address 的订阅槽当没有——与 ConfigModel 读盘同一套规则
             // （两边共用 ConfigRecords.readGroupSubscription，所以不可能一处认一处不认）。
             const snapshot = parseSnapshotParts(JSON.parse(groupsFileContent(
-                '[{"id":"g","name":"G","connections":[],"subscription":{"updatedAt":12}}]', '[]')) as object, []);
+                '[{"id":"g","name":"G","connections":[],"subscription":{"updatedAt":12}}]', '[]')) as object,
+                undefined, []);
             expect(snapshot.groups[0].subscription).assertUndefined();
         });
 
@@ -396,6 +523,76 @@ export default function backupModelTest() {
             expect(collected.snapshot.connections[0].config === undefined).assertTrue();
         });
 
+        it('collects_a_new_format_config_dir_from_both_index_files', TestType.FUNCTION, (): void => {
+            // 现在磁盘上的真实形状：groups.json 只有 groups，索引在 connections.json。
+            // 这条同时钉住"collectBackupSnapshot 会把索引交上去"——漏了它，导出就是零条连接。
+            const collected = collectBackupSnapshot([
+                fileEntry(GROUPS_FILE, groupsOnlyContent(
+                    '[{ "id": "default", "name": "Default", "connections": ["c1"] }]')),
+                fileEntry(CONNECTIONS_INDEX_FILE, indexFileContent(
+                    '[{ "id": "c1", "name": "node-a", "metadata": { "protocol": "vmess" } }]')),
+                fileEntry(connectionConfigPath('c1'), '{ "remarks": "node-a" }')
+            ]);
+
+            expect(collected.issues.length).assertEqual(0);
+            expect(collected.snapshot.groups[0].connections[0]).assertEqual('c1');
+            expect(collected.snapshot.connections.length).assertEqual(1);
+            expect(collected.snapshot.connections[0].name).assertEqual('node-a');
+            const config = collected.snapshot.connections[0].config;
+            expect(config !== undefined).assertTrue();
+            if (config !== undefined) {
+                expect((config as Record<string, string>)['remarks']).assertEqual('node-a');
+            }
+        });
+
+        it('a_broken_index_file_does_not_take_the_groups_file_down_with_it', TestType.FUNCTION, (): void => {
+            // connections.json 被改坏：只提醒一句，回落去读 legacy 那一段；groups.json 照常可用，
+            // 而且没有 fatal——导出不会被它拒掉（P1-5 迁移矩阵的最后一行）。
+            const collected = collectBackupSnapshot([
+                fileEntry(GROUPS_FILE, groupsFileContent(
+                    '[{ "id": "default", "name": "Default", "connections": ["c1"] }]',
+                    '[{ "id": "c1", "name": "node-a" }]')),
+                fileEntry(CONNECTIONS_INDEX_FILE, '{ oops'),
+                fileEntry(connectionConfigPath('c1'), '{ "remarks": "node-a" }')
+            ]);
+
+            expect(hasIssueCode(collected.issues, BackupIssueCode.NotJson)).assertTrue();
+            for (const issue of collected.issues) {
+                expect(issue.fatal).assertFalse();
+            }
+            expect(collected.snapshot.groups.length).assertEqual(1);
+            expect(collected.snapshot.connections.length).assertEqual(1);
+            expect(collected.snapshot.connections[0].name).assertEqual('node-a');
+            expect(collected.snapshot.connections[0].config !== undefined).assertTrue();
+        });
+
+        it('a_missing_index_file_is_not_an_issue_at_all', TestType.FUNCTION, (): void => {
+            // 老配置本来就没有 connections.json：读不到它是正常路径，不许新增问题码。
+            const collected = collectBackupSnapshot([
+                fileEntry(GROUPS_FILE, groupsFileContent(
+                    '[{ "id": "default", "name": "Default", "connections": ["c1"] }]',
+                    '[{ "id": "c1", "name": "node-a" }]')),
+                fileEntry(connectionConfigPath('c1'), '{ "remarks": "node-a" }')
+            ]);
+
+            expect(collected.issues.length).assertEqual(0);
+            expect(collected.snapshot.connections.length).assertEqual(1);
+        });
+
+        it('ignores_an_inline_config_left_in_the_index_file', TestType.FUNCTION, (): void => {
+            // 上一次还原会在 connections.json 的条目里内联一份 config；正文文件不在就不能拿它当真。
+            const collected = collectBackupSnapshot([
+                fileEntry(GROUPS_FILE, groupsOnlyContent(
+                    '[{ "id": "a", "name": "A", "connections": ["c1"] }]')),
+                fileEntry(CONNECTIONS_INDEX_FILE, indexFileContent(
+                    '[{ "id": "c1", "name": "node-a", "metadata": {},'
+                    + ' "config": { "remarks": "left over from a restore" } }]'))
+            ]);
+
+            expect(hasIssueCode(collected.issues, BackupIssueCode.MissingConnectionConfig)).assertTrue();
+            expect(collected.snapshot.connections[0].config === undefined).assertTrue();
+        });
+
         it('maps_only_real_connection_config_paths', TestType.FUNCTION, (): void => {
             expect(connectionIdOfConfigPath(GROUPS_FILE) === undefined).assertTrue();
             expect(connectionIdOfConfigPath(CONSOLIDATED_BACKUP_FILE) === undefined).assertTrue();
@@ -403,6 +600,9 @@ export default function backupModelTest() {
             expect(connectionIdOfConfigPath('connections/') === undefined).assertTrue();
             expect(connectionIdOfConfigPath('connections/deep/nested.json') === undefined).assertTrue();
             expect(connectionIdOfConfigPath('connections/c1.json')).assertEqual('c1');
+            // 顶层那份连接索引与正文目录只差一个字符：前缀判定带斜杠，所以它不会被当成某条连接的正文。
+            // 两处名字改任一处都要记得另一个的判定还成立（BackupModel 里那两个常量是挨着定义的）。
+            expect(connectionIdOfConfigPath(CONNECTIONS_INDEX_FILE) === undefined).assertTrue();
         });
     });
 

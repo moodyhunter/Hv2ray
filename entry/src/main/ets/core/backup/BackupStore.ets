@@ -22,6 +22,7 @@ import {
     collectBackupSnapshot,
     CONSOLIDATED_BACKUP_FILE,
     CONNECTIONS_DIR,
+    CONNECTIONS_INDEX_FILE,
     connectionConfigPath,
     createBackupEnvelope,
     decodeBackupEnvelope,
@@ -132,12 +133,16 @@ async function removeQuiet(path: string): Promise<void> {
 /**
  * 列出配置目录里的配置文件，path 以配置目录为根。
  * backup.json 是这里的产物，不参与收集，否则快照会被当成一份配置。
+ *
+ * 顶层的三份（groups.json / connections.json / settings.json）都是白名单点名要的：连接索引拆出来
+ * 单独放一份文件之后，白名单漏掉它就是"备份里没有索引、还原后连接全成孤儿"。
+ * connections.json 不会被下面那段按目录的收集误当成正文——connectionIdOfConfigPath 的前缀带斜杠。
  */
 export async function listConfigFiles(baseDir: string): Promise<IBackupFileEntry[]> {
     const files: IBackupFileEntry[] = [];
 
     for (const name of await listFileNames(baseDir)) {
-        if (name !== GROUPS_FILE && name !== SETTINGS_FILE) {
+        if (name !== GROUPS_FILE && name !== SETTINGS_FILE && name !== CONNECTIONS_INDEX_FILE) {
             continue;
         }
         const content = await readFullFile(joinPath(baseDir, name));
@@ -209,14 +214,19 @@ async function readConsolidatedBackup(baseDir: string): Promise<IBackupDecodeRes
     return decodeBackupEnvelope(text);
 }
 
-/** groups.json 自己是否可用，决定还原失败时是保留现状还是推倒重来。 */
+/**
+ * groups.json 自己是否可用，决定还原失败时是保留现状还是推倒重来。
+ * 判定语义没变：能解析出至少一个分组就算可用。第二个入参传 undefined 是因为这里只问 groups.json
+ * 一份文件——连接索引在不在、坏不坏，都不构成"groups.json 不可用"的理由（新格式下它本来就没有
+ * 顶层 connections 段，那才是常态）。
+ */
 async function isGroupsFileUsable(baseDir: string): Promise<boolean> {
     const text = await readFullFile(joinPath(baseDir, GROUPS_FILE));
     if (text === undefined) {
         return false;
     }
     try {
-        const snapshot = parseSnapshotParts(JSON.parse(text) as object, []);
+        const snapshot = parseSnapshotParts(JSON.parse(text) as object, undefined, []);
         return snapshot.groups.length > 0;
     } catch (error) {
         return false;
@@ -247,7 +257,10 @@ export async function restoreSystemBackup(baseDir: string,
 
     if (plan.action === BackupRestoreAction.Reset) {
         // 恢复出来的配置不可用：删掉入口文件，应用下次启动时重建默认配置。
+        // 连接索引也要一起删——它是 groups.json 的**下一跳**（groups 引用索引、索引引用正文），
+        // 留着它，"推倒重来"就把旧索引读回来了。正文不删：没有索引引用它们，它们只是孤儿。
         await removeQuiet(joinPath(baseDir, GROUPS_FILE));
+        await removeQuiet(joinPath(baseDir, CONNECTIONS_INDEX_FILE));
         await removeQuiet(joinPath(baseDir, CONSOLIDATED_BACKUP_FILE));
         return { plan: plan, applied: true, issues: decoded.issues };
     }

@@ -18,17 +18,27 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
    `entry/src/main/ets/vpn/VCoreManager.ets`（调用方）。
    载荷的字段只定义在 `core/vpnlaunch/LaunchModel.ets` 的 `ILaunchPayload`，
    `VCoreManager.StartVCoreParams` 是它的别名——加参数改这一处就够了，不用再动界面。
-3. **改配置模型 = 改磁盘格式。** `groups.json`、`connections/<id>.json`、`settings.json` 的**解析与渲染
-   只在 `core/config/ConfigModel.ets` 一处**（`parseRecordText` / `renderGroupsRecord` /
-   `renderSettingsRecord` / `renderConnectionRecord`）；文件名与相对路径的词汇只在
-   `core/backup/BackupModel.ets`（`GROUPS_FILE` / `SETTINGS_FILE` / `connectionConfigPath`）——
-   备份侧的 `renderBackupConfigFiles` 是同一形状的第二个写入者，两处必须同源。落盘只在
-   `core/config/ConfigManager.ets`。同一批文件还被 `core/config/Generation.ets` 和备份还原模块
+3. **改配置模型 = 改磁盘格式。** `groups.json`、`connections.json`（连接索引）、`connections/<id>.json`、
+   `settings.json` 的**解析与渲染只在 `core/config/ConfigModel.ets` 一处**（`parseRecordText` /
+   `renderGroupsRecord` / `renderConnectionsIndexRecord` / `renderSettingsRecord` / `renderConnectionRecord`；
+   要重写索引的写计划一律从 `renderIndexRecords()` 取，两份同批、顺序固定）；文件名与相对路径的词汇只在
+   `core/backup/BackupModel.ets`（`GROUPS_FILE` / `CONNECTIONS_INDEX_FILE` / `SETTINGS_FILE` /
+   `connectionConfigPath`）——备份侧的 `renderBackupConfigFiles` 是同一形状的第二个写入者，两处必须同源。
+   落盘只在 `core/config/ConfigManager.ets`。同一批文件还被 `core/config/Generation.ets` 和备份还原模块
    （`core/backup/`，另有详细文档 `entry/src/main/ets/core/backup/README.md`）读写。
    组记录上的 `subscription`（订阅地址 + 上次导入时间，只在 `groups.json` 里，没有独立文件）就是这条
    规则的第二个现场：**读它有三处**——`core/config/ConfigRecords.ts` 的 `readGroupSubscription`（唯一一份判定）、
    `ConfigModel.normalizeGroupSubscription`（读盘）、`BackupModel.parseSnapshotParts`（快照）。
    `parseSnapshotParts` 是**重建对象**而不是搬运，不在那里读出来的字段会在还原时被丢掉。
+   **第三个现场是连接索引本身**：它从 groups.json 拆到了独立的 `connections.json`，读盘是**双读单写**——
+   `connections.json` 为准，groups.json 里那段 legacy `connections` 只补前者没有的 id；写只写新文件，
+   这条回退通道本身就是迁移通道（没有独立的迁移器，冷启动 load→save 完成迁移）。这条来源规则只有两个实现，
+   但必须同一条规则：`ConfigModel.ingestRecords(groupsText, settingsText, connectionsText)` 读配置目录，
+   `BackupModel.parseSnapshotParts(groupsRaw, connectionsRaw | undefined, issues)` 经 `indexSourcesOf()`
+   读快照摊出来的同一批文件（备份信封的 `snapshot` 本来就内联，`decodeBackupEnvelope` 于是传 `undefined`，
+   走的就是"只有一份来源"那条分支，没有特殊代码）。两处写得不一样，还原后就是"groups.json 引用着
+   索引里没有的连接"。`indexSourcesOf` 与 `ingestRecords` 刻意不互相 import（BackupModel 不想把活状态类
+   拖进自己的用例），所以"同源"靠注释互指 + 两侧各自的用例钉住。
 
 ## 1. 环境准备
 
@@ -116,10 +126,10 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/ets/pages/Settings.ets` | WireGuard 参数、备份与还原入口 |
 | `entry/src/main/ets/pages/Configurations.ets` | 订阅页：取正文 → 看一眼 → 导进来。它只调 `core/subscription/` 与 `ConfigManager`，自己不再解正文（原先那段 base64 嗅探与逐行分派都在页面里，用例跑不到） |
 | `entry/src/main/ets/pages/FilterListDemo.ets` | vendored `module_filter_list` 的 demo，不属于主功能 |
-| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ 组的 `planCreateGroup`/`planRenameGroup`/`planRemoveGroup`/`planSetGroupSubscription` + 连接的 `planImport`/`planRename`/`planMove`/`planRemove`/`planUpdateContent`/`planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords`（含订阅槽的归一化）+ `parseRecordText`/`renderRecordText`/`endpointKeyOf`/`identityKeyOf`（认同一条连接用的是后者：端点 + uuid/password）+ 连接的**族属判定**（端点 → `IPv4` / `IPv6`：只有字面量 IP 才算，域名和读不出的写法是空串 = 界面上不显示标记；那两串标记文字就是这一层的常量，页面不再拼）。原先那套"按组找重名、同族属不止一条就分级带上地址/端口"的判定已删——族属是连接自身的属性，不需要按组比较。id 由构造注入，用例给确定序列；**时间戳由调用方传**（`planImport` 的 `importedAt`），model 自己不取时钟。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
-| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs`/`application`/`BuildProfile` 的**文件读写后端** + 单例 + 变更通知：定路径、读正文交给 model、把 model 的写计划落盘（先删后写）。返回值布尔一律表示"落盘是否成功"而不是"内存改没改"；`createGroup`/`importConnections`/`renameGroup`/`removeGroup`/`setGroupSubscription` 都是 `plan → applyChanges → notifyChanged` 的同一形状；连接的族属标记走一份**进程内缓存**：`familyOf(connId)` 同步查表（空串 = 不显示），`ensureFamilies(connIds)` 读正文把缓存取到最新，返回 `void`——**只保证取值**，"哪些行要重画"由界面拿自己显示的旧值比对出来（它不能回报：写正文的几条路径会先更新缓存再 `notifyChanged()`）。代价与旧的"按组找重名再只读涉及到的那几条正文"不同：**冷启动是每条连接一次读盘**，"组里没重名就一次 I/O 都不花"已经不成立，之后才是查表；`Date.now()` 在这里取 |
+| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ 组的 `planCreateGroup`/`planRenameGroup`/`planRemoveGroup`/`planSetGroupSubscription` + 连接的 `planImport`/`planRename`/`planMove`/`planRemove`/`planUpdateContent`/`planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords(groupsText, settingsText, connectionsText)`（三个入参都是摊平的文件正文，读不到传 `undefined`；含订阅槽的归一化；连接索引按 §0.3 那条规则合并——`connections.json` 为准，groups.json 里 legacy 段只补前者没有的 id，两份解析彼此独立，坏一份不带崩另一份）+ `parseRecordText`/`renderRecordText`/`endpointKeyOf`/`identityKeyOf`（认同一条连接用的是后者：端点 + uuid/password）+ 连接的**族属判定**（端点 → `IPv4` / `IPv6`：只有字面量 IP 才算，域名和读不出的写法是空串 = 界面上不显示标记；那两串标记文字就是这一层的常量，页面不再拼）。原先那套"按组找重名、同族属不止一条就分级带上地址/端口"的判定已删——族属是连接自身的属性，不需要按组比较。描述磁盘形状的是两个记录类：`GroupsRecordRoot`（`doSerialize` **只写 `groups`**；`doFill` 仍读那段 legacy `connections`，但必须容忍它缺失或不是数组——那里一抛，`parseRecordText` 就把它吞成"整份 groups.json 读不出"，`seedDefaultGroups` 补两个空组，而 `EntryAbility` 紧接着的 `saveConfigurations()` 把空配置写回磁盘，用户的分组在第二次启动时全没、正文全成孤儿）和 `ConnectionsIndexRoot`（connections.json 的顶层）。要重写索引的 plan 都从 `renderIndexRecords()` 取（顺序就是 `connections.json` → `groups.json`），连带正文的用 `appendIndexRecords()` 接在后面——这些点（ConfigModel 里 9 处 plan 加上 `ConfigManager.saveConfigurations`）漏一处就是"索引与组不同批写"，真机上只表现成"下次启动少了几条连接"，很难归因。`planUpdateContent` 是唯一的例外：它只改正文，索引里没有它的份（用例 `plans_only_the_connection_file_for_a_content_update` 钉着）。id 由构造注入，用例给确定序列；**时间戳由调用方传**（`planImport` 的 `importedAt`），model 自己不取时钟。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
+| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs`/`application`/`BuildProfile` 的**文件读写后端** + 单例 + 变更通知：定路径、读正文交给 model、把 model 的写计划落盘（先删后写，顺序照 writes 数组，也就是 `renderIndexRecords()` 那一份）。`loadConfigurations()` 读**三份**（`groups.json` / `settings.json` / `connections.json`；最后那份读不到就交 `undefined`，由 model 回退——老配置就是没有这个文件，**不是错误**），`saveConfigurations()` 写**两份索引**（`connections.json` 在前）——EntryAbility 冷启动 load 之后紧接着就是它，所以**这一步就是老格式 → 新格式的执行点**，没有独立的迁移器。返回值布尔一律表示"落盘是否成功"而不是"内存改没改"；`createGroup`/`importConnections`/`renameGroup`/`removeGroup`/`setGroupSubscription` 都是 `plan → applyChanges → notifyChanged` 的同一形状；连接的族属标记走一份**进程内缓存**：`familyOf(connId)` 同步查表（空串 = 不显示），`ensureFamilies(connIds)` 读正文把缓存取到最新，返回 `void`——**只保证取值**，"哪些行要重画"由界面拿自己显示的旧值比对出来（它不能回报：写正文的几条路径会先更新缓存再 `notifyChanged()`）。代价与旧的"按组找重名再只读涉及到的那几条正文"不同：**冷启动是每条连接一次读盘**，"组里没重名就一次 I/O 都不花"已经不成立，之后才是查表；`Date.now()` 在这里取 |
 | `entry/src/main/ets/core/config/ConfigRecords.ts` | `IGroup`（就是 groups.json 里 `groups` 数组的元素）+ `IGroupSubscription` + `readGroupSubscription`（配置读盘与备份快照共用的判定）+ 兜底组 id 常量 + `IImportedConnection` / `IImportSummary`。必须放在纯 `.ts` 里，否则 `ConfigModel` 一 import `ConfigCommon.ets` 就把 `fs` 拖进来 |
-| `entry/src/main/ets/core/config/Connection.ets` | groups.json 里**连接索引**那一半的活状态类：`@ObservedV2`，只有 `id` / `@Trace name` / `metadata`（正文不在这里，在 `connections/<id>.json`）。`ConfigModel.insertConnection` 与 `ingestRecords` 造的、`connections` Map 存的、Home 的行缓存按 id 复用的都是同一个实例——所以改名之类的写法是**改实例的 `@Trace`**，不是换新对象（换新对象才重画，见第 8 节那条坑） |
+| `entry/src/main/ets/core/config/Connection.ets` | **connections.json**（连接索引）那份文件的活状态类：`@ObservedV2`，只有 `id` / `@Trace name` / `metadata`（正文不在这里，在 `connections/<id>.json`）。它**不再**是 groups.json 的一半——groups.json 从这一版起只剩分组，读到的 legacy 索引也经 `ConnectionsIndexRoot`/`GroupsRecordRoot` 造出这个类的实例。`ConfigModel.insertConnection` 与 `ingestRecords` 造的、`connections` Map 存的、Home 的行缓存按 id 复用的都是同一个实例——所以改名之类的写法是**改实例的 `@Trace`**，不是换新对象（换新对象才重画，见第 8 节那条坑） |
 | `entry/src/main/ets/core/config/ConfigMetadata.ets` | `Connection.metadata` 的可序列化包装：内部是 `Map`，`doSerialize` 时非字符串值丢掉并报错、`ValidMetaDataKey` 之外的 key **照样保留**只警告（磁盘上的未知字段不能在读回时消失）。合法 key 目前只有 `'protocol'`，那份白名单在 `ConfigMetadataTypes.ts` |
 | `entry/src/main/ets/core/config/ConfigCommon.ets` | 只剩 `readFullFile` / `writeTextFile` 两个搬字节的函数（解析与渲染归 `ConfigModel`） |
 | `entry/src/main/ets/core/config/ConfigTags.ts` | 所有出站/入站 tag、stats 端口、geo 文件路径的单一来源。路由规则按 tag 指向出站，**这些值必须同源**：改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处） |
@@ -128,7 +138,7 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/ets/core/config/Config.ts` / `ConfigDefs.ts` / `ConfigMetadataTypes.ts` | 内核配置的纯类型（`.ts`，无 UI、无系统 API） |
 | `entry/src/main/ets/core/vpnlaunch/LaunchModel.ets` | 启动内核的**全部决策**，纯逻辑：`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER`、`LAUNCH_PAYLOAD_PARAM`（want 里放载荷的那个键，写侧 `VpnLauncher` 读侧 `VpnAbility`）、`VPN_ABILITY_NAME`（起停、wantAgent 与 module.json5 同一处来源）、`ILaunchPayload`、`parseLaunchPayload()`（读回载荷并挡住空配置）、`LaunchFailure`、`assemble()`。用例在 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` |
 | `entry/src/main/ets/core/vpnlaunch/VpnLauncher.ets` | 起停内核的唯一副作用点：读连接文件、清 `access.log`/`error.log`、组 `Want`、调 `vpnExtension`、重启的 500ms 时序。`start()` 只返回 `LaunchFailure`，弹窗归界面 |
-| `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md` |
+| `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md`。这一层还持有**配置文件名的唯一词汇**（`GROUPS_FILE` / `CONNECTIONS_INDEX_FILE` / `SETTINGS_FILE` / `CONNECTIONS_DIR` / `connectionConfigPath`）——注意 `connections.json`（顶层索引）与 `connections/`（正文目录）只差一个字符，`connectionIdOfConfigPath` 的前缀判定带斜杠所以不会混，改任一个都要确认另一个的判定还成立。索引拆分在这一层的三处落点：`parseSnapshotParts(groupsRaw, connectionsRaw | undefined, issues)` 的合并规则（本体在 `indexSourcesOf()`，与 `ConfigModel.ingestRecords` 同一条）、`renderBackupConfigFiles` 写**四份**（`settings.json` 最前，因为谁也不引用它；然后正文 → `connections.json` → `groups.json`）、`BackupStore.listConfigFiles` 的顶层白名单（漏了就是"备份里没有索引、还原后连接全成孤儿"）。`BACKUP_FORMAT_VERSION` **没升**：信封 `snapshot` 的字段一个字没变，变的只是它在磁盘上摊成几个文件——正是 README 那条"只有结构本身变了才升版本"的实例 |
 | `entry/src/main/ets/core/sharelink/` | 分享链接导入：`ShareLinkIO.ets`（这一层的**类型与构造器**：`IShareLinkConnection`、三态结果 `IShareLinkDecodeResult`（`ok`/`reason`/`connections`/`notes`/`groupName`，三态必须分得开否则 UI 只能显示"导入失败"）、`rejectLink`/`acceptLink`/`acceptLinks`，以及注入点 `IBase64Codec` 与导入器接口 `IShareLinkImporter`。**它不是内部文件**：`SubscriptionModel.ets` 也 import `IBase64Codec` + `IShareLinkDecodeResult`，改它就是同时改两层），`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess`/`VMessUrl`/`VLESS`/`Shadowsocks`/`SocksHttp`/`SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util`/`hilog` 的边界，base64 由 `IBase64Codec` 注入） |
 | `entry/src/main/ets/core/subscription/` | 组的订阅。**两层，切法和 sharelink 一样**：`SubscriptionModel.ets` 纯——正文按哪种形状解（含 `://` 走明文逐行、否则先 base64）、跳过空行/注释、`https://` 行给一句人话、按 `groupName` 分桶、产出 `connectionRecordOf(outbound)` 那份"主出站 + 空路由骨架"的正文；base64 与"一行链接怎么解"都是注入的（`IBase64Codec` + `ShareLinkLineDecoder`），所以用例不建 context。`SubscriptionFetcher.ets` 是唯一碰 `@kit.NetworkKit` 的点，失败只返回 undefined，文案归界面。没有独立文件：订阅地址与上次时间就在 `groups.json` 的组记录里。用例在 `entry/src/ohosTest/ets/test/SubscriptionModel.test.ets` |
 | `entry/src/main/ets/vpn/VpnAbility.ets` | `VpnExtensionAbility`：建 TUN、替换 fd、起停内核、发内核事件 |
@@ -174,20 +184,31 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 ### 配置持久化
 `ConfigModel`（活状态与决策）+ `ConfigManager`（单例与文件读写后端）合起来持有 `<filesDir>/config/`
 （**debug 构建是 `config-debug/`**，由 `ConfigManager.ets` 里的 `CONFIG_FILES_PATH_PREFIX = DEBUG ? ...` 决定）。
-路径的相对部分只来自 `BackupModel` 的 `GROUPS_FILE` / `SETTINGS_FILE` / `connectionConfigPath`——
-`ConfigModel` 生成它们，`ConfigManager` 只拼到绝对路径（原先两边各拼了一遍 `connections/<id>.json`）：
+路径的相对部分只来自 `BackupModel` 的 `GROUPS_FILE` / `CONNECTIONS_INDEX_FILE` / `SETTINGS_FILE` /
+`connectionConfigPath`——`ConfigModel` 生成它们，`ConfigManager` 只拼到绝对路径（原先两边各拼了一遍
+`connections/<id>.json`）：
 
 ```
-groups.json                # 分组（含该组的 subscription 槽）+ 连接索引（id / name / metadata）
+groups.json                # 只有分组（含该组的 subscription 槽）；读侧仍认那段 legacy connections
+connections.json           # 连接索引（id / name / metadata）——从 groups.json 拆出来的那一份
 settings.json              # WireGuard 参数
 connections/<connId>.json  # 每个连接一份完整内核配置
 backup.json                # 备份模块写的自描述快照
 ```
 
+引用链是 `groups.json`（组的 `connections` 是 id）→ `connections.json`（索引）→ `connections/<id>.json`（正文），
+所以**写序固定**：`connections/<id>.json` → `connections.json` → `groups.json`——引用方永远最后写
+（这是既有那条"索引写成功时它指向的正文已经在磁盘上"的延长），唯一定义处是 `ConfigModel.renderIndexRecords()`。
+读侧是**双读单写**：`connections.json` 为准，groups.json 里那段 legacy 只补前者没有的 id，两份解析彼此独立；
+`ConfigManager.saveConfigurations()` 从此写两份索引，而 EntryAbility 冷启动是 load 紧接 save——
+**这一步就是迁移的执行点**，没有独立的迁移器，读侧的回退通道本身就是迁移通道。
+`connections.json` 不存在不是错误（老配置本来就没有），坏 JSON 也只影响它自己，绝不能把 groups.json 一起废掉。
+
 界面靠 `ConfigManager.onChanged(listener)` 刷新；`reloadConfigurations()` 会把磁盘内容推进内存。
 两条时序别混：`loadConfigurations()` 不通知、`reloadConfigurations()` 通知；`saveWireGuardSettings()`
 只在写成功后才推进内存（失败要留着旧值），所以渲染用的是传进来的那份而不是当前值。
-批量导入是"每组一次性读出正文 → `planImport` 匹配 → 一次写盘"，匹配只看内存里的
+批量导入是"每组一次性读出正文 → `planImport` 匹配 → 一次写盘"（N 条连接只写一份正文各一次 +
+`connections.json` 与 `groups.json` 各一份），匹配只看内存里的
 `planned`（读出的正文 + 本次已计划正文），结果与写的调度无关——见第 8 节。
 
 ### 组与订阅
@@ -195,7 +216,9 @@ backup.json                # 备份模块写的自描述快照
 和连接详情页同级（`GROUPS_ROUTE` 与 `DETAIL_ROUTE` 都定义在 `Home.ets`，路由分发在 `detailPageMap`）。
 两条路进同一页：组头的 `…` 菜单 → 管理；右下角加号 → 直接进"新建分组"的表单。
 
-改组名、改订阅、删组都只重写 `groups.json`。删组会连带删 `connections/<id>.json`，但**只删最后一个引用
+改组名、改订阅、删组都不碰连接正文，但会重写**两份索引**（`connections.json` 然后 `groups.json`，见上一节的
+写序）——组那一半的内容确实变了，索引那一半没变也照样带上：两份必须同批写，否则下次读到的就是半迁移状态。
+删组会连带删 `connections/<id>.json`，但**只删最后一个引用
 就在本组的连接**——引用数是当场遍历 `groups` 推出来的，不落计数器（Qv2ray 存了 `__qvConnectionRefCount`，
 订阅更新时直接改列表不动它，于是计数会漂、坏数据要等下次启动才回收）。兜底组 `default` / `subscription`
 不给删：`seedDefaultGroups` 会把它们补回来，界面按 `ConfigRecords` 里的两个常量先把菜单项藏掉，
@@ -263,6 +286,14 @@ uuid/password，再轮到名字；名字这一级的复用是**本批一次性**
    `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过——后两个才是磁盘落到真机上的守门人。
    改 `groups.json` 里组的字段（例如 `subscription`）时，`parseSnapshotParts` 那条路必须一起测：
    它是重建对象，不显式搬运的字段会在还原时静默丢掉。
+   **改连接索引的落点或来源规则，是四个用例文件一起过**：动 `CONNECTIONS_INDEX_FILE`、
+   `ingestRecords` 的双读、`indexSourcesOf`、`renderIndexRecords` 的写序、`renderBackupConfigFiles`、
+   `listConfigFiles` 的顶层白名单、`restoreSystemBackup` 的 reset 分支，就要
+   `ConfigModel.test.ets`（两份索引各自的往返、legacy 回退、两份都在时以 `connections.json` 为准、
+   坏一份不带崩另一份）+ `ConfigManager.test.ets`（真实目录上的 load→save 迁移不丢索引、落盘顺序、
+   `setConfigDirForTest` 那份临时目录现在多了这个文件）+ `BackupModel.test.ets`（快照摊出来的两份文件的
+   合并与渲染）+ `BackupStore.test.ets`（收集带得上索引、reset 删三件、`isGroupsFileUsable` 对新格式判可用）
+   四个都过——它们两两成对：纯层钉规则，沙箱层钉这条规则真的落到磁盘上。
    改订阅正文的处理时 `entry/src/ohosTest/ets/test/SubscriptionModel.test.ets` 要过——它用注入的
    base64 桩与"一行链接怎么解"的桩，所以不联网、不建 context。
 5. 启动装配：改 `LaunchModel` / `Generation` 时 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` 要过——
@@ -275,18 +306,25 @@ uuid/password，再轮到名字；名字这一级的复用是**本批一次性**
 ## 8. 已知可疑点（照实说明，不要顺手“规范化”）
 
 - `pages/FilterListDemo.ets` 与 `Settings.ets` 里的 `module_filter_list` 展示是 demo 残留，不是产品功能。
-- 配置的**写失败仍然只记日志、不上报**：`ConfigManager.applyChanges` 的布尔只来自 groups.json /
-  连接正文有没有写成功，删除失败连布尔都不影响（与拆分前一致）。所以还是可能出现
-  "groups.json 引用了一个不存在的连接文件"，由备份模块事后报成 `missing_connection_config`。
-  按决定保持原样，没有改成 issue 上报。
+- 配置的**写失败仍然只记日志、不上报**：`ConfigManager.applyChanges` 的布尔只来自写计划里的那几个文件
+  （`groups.json` / `connections.json` / 连接正文）有没有写成功，删除失败连布尔都不影响（与拆分前一致）。
+  所以引用链 `groups.json → connections.json → connections/<id>.json` 上仍然可能断一节：
+  "groups.json 引用了一个不在 connections.json 里的 id"，由备份模块事后报成 `unknown_connection`；
+  "connections.json 引用了一个不存在的连接正文"，报成 `missing_connection_config`。
+  按决定保持原样，没有改成 issue 上报。索引拆分新增的一种坏法也要照实说：
+  **两份索引部分失败**（`connections.json` 成功、`groups.json` 失败，或反过来）会留下"索引里有一条没有任何
+  组引用的记录"——当前不报任何 issue，读盘也不报错，只是界面上看不见。
 - 拆分改掉的两处竞态，别当回归：插入连接的正文现在是**按序 await** 落盘（原先 fire-and-forget，
   `notifyChanged()` 可能跑在文件存在之前）；同一次导入里重复端点的匹配只看内存 `planned`
   （原先取决于那次没等到的写有没有完成，会偶发开出两条）。`ConfigModel.test.ets` 钉的是新语义。
   订阅页（`pages/Configurations.ets`）里"建组 + 导入"那一段原先也是 `forEach` + `void (async …)` 的
   fire-and-forget，现在按序 await，同一个理由。
 - 删组是本仓第一个**一次改动删多个文件**的操作：`applyChanges` 先删后写，所以进程在中间被杀掉可能留下
-  "groups.json 已不引用、connections/ 里还有文件"的孤儿正文。这仍然只是日志级别的问题，
-  由备份侧报成 `orphan_connection_config`，不要说成"原子"。
+  "connections.json 已不引用、connections/ 里还有文件"的孤儿正文（正文先删、索引后写，也可能是反过来：
+  索引里还引用着已经没有正文的 id）。索引拆分又多加了一节同样的东西：`connections.json` 写成功而
+  `groups.json` 失败时，groups.json 里会留着已经不在索引里的 id。这仍然只是日志级别的问题，
+  由备份侧报成 `orphan_connection_config` / `missing_connection_config` / `unknown_connection`，
+  不要说成"原子"。写序（正文 → connections.json → groups.json）只保证引用方最后写，不保证中间态不存在。
 - 派生视图那一套"用 @Trace 驱动更新"对**带 UI Design 参数对象的行**不成立（做同名提示时实测：
   文字写在 `HomeConnectionRow` 的 `@Trace` 上、换 `Repeat` 的键值、改成宿主 `@Local`→子组件 `@Param`，
   三条路都不会让已经建好的那一行的 build 再跑；只有把它换成新实例重建才重画）。现在的族属标记就是

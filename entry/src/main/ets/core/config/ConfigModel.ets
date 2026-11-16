@@ -2,7 +2,13 @@
 
 /**
  * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，组与连接的增删改、
- * 批量导入与订阅字段的全部判断，以及 groups.json / settings.json / connections/<id>.json 的解析与渲染。
+ * 批量导入与订阅字段的全部判断，以及 groups.json / connections.json / settings.json /
+ * connections/<id>.json 的解析与渲染。
+ *
+ * 磁盘上的连接索引已经拆成独立的 connections.json；groups.json 里那一段 connections 只在**读**的时候
+ * 还认（老配置 / 老备份的回退通道），渲染时不再写回去。两份索引的解析彼此独立，坏一份不带崩另一份，
+ * 合并规则是"connections.json 为准，legacy 只补它没有的 id"——core/backup/ 的 parseSnapshotParts
+ * 以后接的是同一条规则（下一件事，本层先把读盘做对）。
  *
  * 这个文件不 import fs / application / BuildProfile，也不 import ConfigCommon 的读写函数：
  * 读的时候输入是**已经摊平的文件文本**（ingestRecords），写的时候输出是**哪个相对路径该写什么**
@@ -21,7 +27,8 @@
 import Logger from '../../utils/Logging';
 import { ISerializable } from '../common/ISerializable';
 import { Ctor, extendsBase } from '../common/SerializableTypes';
-import { connectionConfigPath, GROUPS_FILE, IBackupFileEntry, SETTINGS_FILE } from '../backup/BackupModel';
+import { connectionConfigPath, CONNECTIONS_INDEX_FILE, GROUPS_FILE, IBackupFileEntry,
+    SETTINGS_FILE } from '../backup/BackupModel';
 import { ConfigRoot } from './Config';
 import { JsonObject } from './ConfigDefs';
 import { IGroup, IGroupSubscription, IImportedConnection, IImportSummary,
@@ -31,13 +38,21 @@ import { WireGuardSettings } from './WgSettings';
 
 const TAG = 'config/ConfigModel';
 
-/** groups.json 的顶层记录：分组 + 连接索引。它只描述磁盘上的那份形状，不是内存状态。 */
-class Hv2rayConfigRoot extends ISerializable {
+/**
+ * groups.json 的顶层记录：只剩分组。
+ *
+ * 那个 connections 字段是**只读的 legacy 回退通道**：老配置（以及老备份摊出来的文件）里索引还在
+ * groups.json 里，读它是为了不丢用户的数据；渲染时不再把它写回去（写只写 connections.json）。
+ * 缺这个字段、或者它不是数组，都必须照常把 groups 交出去——这里一旦抛，parseRecordText 会把它吞成
+ * "整份 groups.json 读不出"，于是 seedDefaultGroups 补两个空组，而 EntryAbility 紧接着的
+ * saveConfigurations 就把这份空配置写回磁盘：用户的所有分组在第二次启动时消失，正文全成孤儿。
+ */
+class GroupsRecordRoot extends ISerializable {
     groups: IGroup[];
     connections: Connection[];
 
     constructor() {
-        super('Hv2rayConfigRoot');
+        super('GroupsRecordRoot');
         this.groups = [];
         this.connections = [];
     }
@@ -45,13 +60,14 @@ class Hv2rayConfigRoot extends ISerializable {
     protected doSerialize(): object {
         const obj: object = new Object;
         obj['groups'] = this.groups;
-        obj['connections'] = this.connections.map(connection => connection.Serialize());
         return obj;
     }
 
     protected doFill(input: object): void {
         this.groups = input['groups'] as IGroup[];
-        const arrayObj = input['connections'] as object[];
+        // 不是数组（缺失、null、人手改成了对象）就当没有 legacy 索引：这里绝不能抛，抛了整份
+        // groups.json 会被 parseRecordText 吞成 undefined，用户的所有分组就没了（见类注释）。
+        const arrayObj = Array.isArray(input['connections']) ? input['connections'] as object[] : [];
         for (let i = 0; i < arrayObj.length; i++) {
             const obj = arrayObj[i] as object;
             const conn = new Connection();
@@ -62,9 +78,39 @@ class Hv2rayConfigRoot extends ISerializable {
 }
 
 /**
+ * connections.json 的顶层记录：连接索引（id / name / metadata，Phase 2 再加 tags）。
+ * 正文不在这里，正文在 connections/<id>.json——索引只是"有哪些条连接、各叫什么名字"的那一层。
+ */
+class ConnectionsIndexRoot extends ISerializable {
+    connections: Connection[];
+
+    constructor() {
+        super('ConnectionsIndexRoot');
+        this.connections = [];
+    }
+
+    protected doSerialize(): object {
+        const obj: object = new Object;
+        obj['connections'] = this.connections.map(connection => connection.Serialize());
+        return obj;
+    }
+
+    protected doFill(input: object): void {
+        // 缺字段 / 不是数组都当"这份索引是空的"，不抛：这份文件读不出只影响它自己，
+        // groups.json 那份照常可用（两份解析彼此独立）。
+        const arrayObj = Array.isArray(input['connections']) ? input['connections'] as object[] : [];
+        for (let i = 0; i < arrayObj.length; i++) {
+            const conn = new Connection();
+            conn.Fill(arrayObj[i] as object);
+            this.connections.push(conn);
+        }
+    }
+}
+
+/**
  * 一次改动要落盘的东西。path 一律相对配置目录，用的就是 backup/BackupModel 那套词汇
- * （GROUPS_FILE / SETTINGS_FILE / connectionConfigPath）——原先 ConfigManager 自己又拼了一遍
- * connections/<id>.json，两处不同源就是备份读不到配置的入口。
+ * （GROUPS_FILE / CONNECTIONS_INDEX_FILE / SETTINGS_FILE / connectionConfigPath）——原先
+ * ConfigManager 自己又拼了一遍 connections/<id>.json，两处不同源就是备份读不到配置的入口。
  */
 export interface IConfigChanges {
     writes: IBackupFileEntry[];
@@ -360,11 +406,28 @@ export class ConfigModel {
     // ---------------------------------------------------------------- 读：摊平的文件文本 → 内存
 
     /**
-     * groups.json / settings.json 的正文（读不到就传 undefined）。这里只推进内存、不通知界面：
-     * 通知由调用方决定，loadConfigurations() 冷启动时不通知，reloadConfigurations() 才通知。
+     * groups.json / settings.json / connections.json 的正文（读不到就传 undefined）。这里只推进内存、
+     * 不通知界面：通知由调用方决定，loadConfigurations() 冷启动时不通知，reloadConfigurations() 才通知。
+     *
+     * 连接索引有两个来源，两份解析**彼此独立**（一份坏不能带崩另一份），合并规则按 docs 的 P1-2 第 3 条：
+     *   - connections.json 为准；
+     *   - groups.json 里的 legacy 段只补前者没有的 id —— 半迁移状态（两份都在、内容已经有点漂）也稳定，
+     *     而且下次 saveConfigurations 就把合并后的那一份整体写到新文件里。
+     * 插入顺序是"connections.json 的顺序 + 只存在于 legacy 的那几条"：渲染时按 Map 的插入顺序落盘，
+     * 所以读—写往返不会把索引打乱。
      */
-    public ingestRecords(groupsText: string | undefined, settingsText: string | undefined): void {
-        const root = parseRecordText(Hv2rayConfigRoot, groupsText, GROUPS_FILE);
+    public ingestRecords(groupsText: string | undefined, settingsText: string | undefined,
+        connectionsText: string | undefined): void {
+        const merged: Map<string, Connection> = new Map();
+
+        const index = parseRecordText(ConnectionsIndexRoot, connectionsText, CONNECTIONS_INDEX_FILE);
+        if (index !== undefined) {
+            for (const connection of index.connections) {
+                merged.set(connection.id, connection);
+            }
+        }
+
+        const root = parseRecordText(GroupsRecordRoot, groupsText, GROUPS_FILE);
         if (root) {
             for (const group of root.groups) {
                 // 读边界归一化：磁盘上的 subscription 可能是老配置里没有、也可能是人手改坏了一半。
@@ -373,8 +436,15 @@ export class ConfigModel {
             }
 
             for (const connection of root.connections) {
-                this.connections.set(connection.id, connection);
+                // 只补新索引里没有的 id：同一个 id 两处都有时以 connections.json 为准。
+                if (merged.get(connection.id) === undefined) {
+                    merged.set(connection.id, connection);
+                }
             }
+        }
+
+        for (const connection of merged.values()) {
+            this.connections.set(connection.id, connection);
         }
 
         // settings.json 缺失或读不出时按 undefined 处理，这里保留内置默认值。
@@ -416,11 +486,44 @@ export class ConfigModel {
 
     // ---------------------------------------------------------------- 写：内存 → 要落盘的正文
 
+    /**
+     * groups.json：只剩分组。索引那一半不再写回来（读侧的 legacy 回退是单向的，写到 connections.json）。
+     * 保留这个函数而不是并进 renderIndexRecords()：用例要单独断言 groups 那一半的形状。
+     */
     public renderGroupsRecord(): IBackupFileEntry {
-        const root = new Hv2rayConfigRoot();
+        const root = new GroupsRecordRoot();
         root.groups = Array.from(this.groups.values());
-        root.connections = Array.from(this.connections.values());
         return { path: GROUPS_FILE, content: renderRecordText(root) };
+    }
+
+    /** connections.json：连接索引。 */
+    public renderConnectionsIndexRecord(): IBackupFileEntry {
+        const root = new ConnectionsIndexRoot();
+        root.connections = Array.from(this.connections.values());
+        return { path: CONNECTIONS_INDEX_FILE, content: renderRecordText(root) };
+    }
+
+    /**
+     * 两份索引的写计划，**顺序固定**为 connections.json → groups.json：groups.json 是引用方，
+     * 引用方永远最后写（docs §3 第 4 条，把既有那条"索引写成功时它指向的正文已经在磁盘上"照原样延长）。
+     *
+     * 所有改动索引的 plan 都从这里取，而不是各自拼两份：这十处漏一处就是"索引与组不同批写"，
+     * 那种坏法在真机上只会表现成"下次启动少了几条连接"，很难归因。只动组名、成员归属、订阅槽的改动
+     * 也一样带上 connections.json——两份必须同批写，否则下次读到的就是半迁移状态。
+     * 要连正文一起写的用 appendIndexRecords()，保证顺序是 正文 → connections.json → groups.json。
+     */
+    public renderIndexRecords(): IBackupFileEntry[] {
+        const writes: IBackupFileEntry[] = [];
+        writes.push(this.renderConnectionsIndexRecord());
+        writes.push(this.renderGroupsRecord());
+        return writes;
+    }
+
+    /** 把两份索引接在已经排好的正文后面（写序的唯一定义处是 renderIndexRecords）。 */
+    private appendIndexRecords(writes: IBackupFileEntry[]): void {
+        for (const write of this.renderIndexRecords()) {
+            writes.push(write);
+        }
     }
 
     /** 传实例而不是用当前值：settings.json 只在写成功后才推进内存（见 saveWireGuardSettings）。 */
@@ -442,10 +545,12 @@ export class ConfigModel {
             return { ok: false, changes: noChanges() };
         }
         const conn = this.insertConnection(group, connectionName);
+        const writes: IBackupFileEntry[] = [this.renderConnectionRecord(conn.id, content)];
+        this.appendIndexRecords(writes);
         return {
             ok: true,
             changes: {
-                writes: [this.renderConnectionRecord(conn.id, content), this.renderGroupsRecord()],
+                writes: writes,
                 deletes: []
             }
         };
@@ -472,7 +577,7 @@ export class ConfigModel {
         return {
             id: created.id,
             created: true,
-            changes: { writes: [this.renderGroupsRecord()], deletes: [] }
+            changes: { writes: this.renderIndexRecords(), deletes: [] }
         };
     }
 
@@ -489,7 +594,7 @@ export class ConfigModel {
             return { ok: false, changes: noChanges() };
         }
         group.name = trimmed;
-        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+        return { ok: true, changes: { writes: this.renderIndexRecords(), deletes: [] } };
     }
 
     /**
@@ -516,7 +621,7 @@ export class ConfigModel {
             };
             group.subscription = next;
         }
-        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+        return { ok: true, changes: { writes: this.renderIndexRecords(), deletes: [] } };
     }
 
     /**
@@ -554,7 +659,7 @@ export class ConfigModel {
         }
 
         this.groups.delete(groupId);
-        return { ok: true, removedConnections: removed, changes: { writes: [this.renderGroupsRecord()], deletes: deletes } };
+        return { ok: true, removedConnections: removed, changes: { writes: this.renderIndexRecords(), deletes: deletes } };
     }
 
     /** 除了 fromGroupId 以外还有几个组引用这条连接。0 表示删掉这个组它就成了孤儿。 */
@@ -570,7 +675,7 @@ export class ConfigModel {
 
     /**
      * 批量导入（订阅、机场包）的判断。两件事是逐条调用 addConnectionToGroup 做不到的：
-     *   1. 只写一次 groups.json——否则 N 条连接会把同一个文件重写 N 次；
+     *   1. 只写一次索引——否则 N 条连接会把 connections.json / groups.json 各重写 N 次；
      *   2. 复用已有连接——身份键（协议 / 地址 / 端口 + 用户身份）相同就是同一条，先把它定下来；
      *      身份没中但名字相同也复用（节点换 IP、换 uuid 时不丢历史）。名字这一级是**本批一次性**的：
      *      同一个名字已经被一条身份不同的正文占用过就不再抢，所以订阅里同名的 IPv4/IPv6 两条会留下
@@ -646,8 +751,8 @@ export class ConfigModel {
             group.subscription.updatedAt = importedAt;
         }
 
-        // 连接正文在前、groups.json 在后：索引写成功时它指向的文件已经在磁盘上了。
-        writes.push(this.renderGroupsRecord());
+        // 连接正文在前，然后 connections.json、最后 groups.json：索引写成功时它指向的文件已经在磁盘上了。
+        this.appendIndexRecords(writes);
         return {
             ok: true,
             summary: summary,
@@ -672,7 +777,7 @@ export class ConfigModel {
 
         return {
             ok: true,
-            changes: { writes: [this.renderGroupsRecord()], deletes: [connectionConfigPath(connId)] }
+            changes: { writes: this.renderIndexRecords(), deletes: [connectionConfigPath(connId)] }
         };
     }
 
@@ -690,8 +795,8 @@ export class ConfigModel {
         }
 
         conn.name = trimmed;
-        // 名字只存在 groups.json 里，连接正文不用动。
-        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+        // 名字只存在索引里（现在这份索引就是 connections.json），连接正文不用动。
+        return { ok: true, changes: { writes: this.renderIndexRecords(), deletes: [] } };
     }
 
     public planMove(connId: string, targetGroupId: string): IOperationPlan {
@@ -709,7 +814,7 @@ export class ConfigModel {
         }
         target.connections.push(connId);
 
-        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+        return { ok: true, changes: { writes: this.renderIndexRecords(), deletes: [] } };
     }
 
     public planUpdateContent(connId: string, content: ConfigRoot): IOperationPlan {
@@ -722,7 +827,7 @@ export class ConfigModel {
 
     // ---------------------------------------------------------------- 内部
 
-    /** 只改内存和索引；连接正文由调用方放进 writes——groups.json 要统一写一次。 */
+    /** 只改内存和索引实例；连接正文由调用方放进 writes——两份索引各只写一次。 */
     private insertConnection(group: IGroup, connectionName: string): Connection {
         const conn = new Connection();
         conn.id = this.makeId();

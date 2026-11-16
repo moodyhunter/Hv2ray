@@ -29,13 +29,19 @@
 
 ```
 <filesDir>/config/            # debug 构建下这个目录名是 config-debug/
-├── groups.json               # 分组 + 连接索引（id、name、metadata）
+├── groups.json               # 分组（含该组的 subscription 槽）；顶层只有 groups 这一段
+├── connections.json          # 连接索引（id、name、metadata）——从 groups.json 拆出来的那一份
 ├── settings.json             # WireGuard 设置
 ├── connections/<connId>.json # 每个连接一份完整 v2ray 配置
 └── backup.json               # 本模块写的合并快照（见第 4.2 节）
 ```
 
-`backup.json` 不参与收集：`listConfigFiles()` 只取 `groups.json`、`settings.json` 和 `connections/*.json`，否则快照会被当成一份配置反复套娃。
+注意 `connections.json`（顶层的索引文件）与 `connections/`（装正文的目录）只差一个字符：`connectionIdOfConfigPath`
+按 `'connections/'`（带斜杠）判定，不会把索引误当成正文；改任一个名字都要确认另一个的判定还成立。
+
+`backup.json` 不参与收集：`listConfigFiles()` 只取 `groups.json`、`connections.json`、`settings.json` 和
+`connections/*.json`，否则快照会被当成一份配置反复套娃。顶层这三份都是白名单点名要的：连接索引拆出来单独放一份
+文件之后，白名单漏掉它就是"备份里没有索引、还原后连接全成孤儿"。
 
 ## 3. 物理格式
 
@@ -105,10 +111,11 @@
 | `createdAt` | number | 生成时刻，epoch 毫秒。只用于展示与排查，不参与任何判断。 |
 | `appVersion` | object | 生成这份备份的应用版本（`code` = versionCode，`name` = versionName）。用于还原决策，见第 5 节。 |
 | `snapshot.groups[]` | array | `{ id, name, connections: string[] }`，与运行期 `IGroup` 同构。 |
-| `snapshot.connections[]` | array | `{ id, name, metadata, config? }`。`metadata` 是 `groups.json` 里那份连接元数据原样搬运；`config` 是 `connections/<id>.json` 的内容，缺文件时该字段缺失（而不是写空对象）。 |
+| `snapshot.connections[]` | array | `{ id, name, metadata, config? }` —— 就是连接索引那一层加上一份正文。`metadata` 是 `connections.json`（老配置里是 `groups.json` 内联的那段索引）里那份元数据原样搬运；`config` 是 `connections/<id>.json` 的内容，缺文件时该字段缺失（而不是写空对象）。 |
 | `snapshot.settings` | object | `settings.json` 原样搬运。 |
 
 **没有 schema 迁移层，因为不做有损反序列化**：`metadata` / `config` / `settings` 都按 `object` 搬运，Hv2ray 不认识的字段也照样带回来。所以新增字段不需要升版本；只有**结构本身**变了才需要升 `version` 并在这里加读取分支。
+这一版就按这条规则处理：连接索引从 `groups.json` 拆到独立的 `connections.json`，**信封里 `snapshot` 的字段一个字没变**，变的只是它在磁盘上摊成几个文件——所以 `BACKUP_FORMAT_VERSION` 没有升，新老备份文件之间不需要任何转换。
 
 `decodeBackupEnvelope()` 的判定顺序（任一不通过就返回 fatal issue，不给半成品）：
 
@@ -119,22 +126,38 @@
 
 ### 3.2 快照 ↔ 配置目录
 
-`renderBackupConfigFiles(snapshot)` 摊平成一组相对路径 + 文本；`collectBackupSnapshot(files)` 是反向。两者共用同一份 `snapshot` 形状：`groups.json` 的顶层就是 `{ groups, connections }` 这一层，信封里的 `snapshot` 也是这一层加 `settings`，所以解析函数只有一个（`parseSnapshotParts`）。
+`renderBackupConfigFiles(snapshot)` 摊平成一组相对路径 + 文本；`collectBackupSnapshot(files)` 是反向。两者共用同一份 `snapshot` 形状，但**读盘要接两份文件**：`groups.json` 的顶层现在只有 `{ groups }`，连接索引在 `connections.json`（顶层 `{ connections }`）；信封里的 `snapshot` 则把两者内联在同一个对象里。所以解析函数仍然只有一个（`parseSnapshotParts`），只是签名变成 `parseSnapshotParts(groupsRaw, connectionsRaw | undefined, issues)`：两个入参就是索引的两个来源，后一份读不到时传 `undefined`。
 
-连接配置有**两个存放位置**，采信规则按来源区分，这点必须记牢：
+索引的**来源顺序只有一处定义**——`indexSourcesOf(groupsRaw, connectionsRaw)`：第一个数组来自 `connections.json`，第二个是 `groups.json` 里那段 legacy 索引；按顺序读，前面的赢，后面的只补前面没有的 id（半迁移状态也稳）。只有 legacy 那一份时（老配置、老备份摊出来的文件）就只有一个来源，没有特殊分支。备份信封走的正是这一条：`decodeBackupEnvelope` 的第二个入参传 `undefined`。
+
+`ConfigModel.ingestRecords(groupsText, settingsText, connectionsText)` 读配置目录时用的是**同一条规则**。`BackupModel` 刻意不 import `ConfigModel`（不把自己的用例拖进 `@ObservedV2` 的活状态里），所以"同源"只能靠注释互指 + 两侧各自的用例钉住：规则写得不一样，就是"界面上有这条连接、导出里没有"（或反过来），还原后 `groups.json` 引用着一份索引里没有的连接。
+
+连接配置（正文）有**两个存放位置**，采信规则按来源区分，这点必须记牢：
 
 | 来源 | 连接配置从哪读 |
 | --- | --- |
-| 备份文件（信封） | `snapshot.connections[].config` 内联。`decodeBackupEnvelope` 会把它读出来，还原时 `renderBackupConfigFiles` 据此写回 `connections/<id>.json`。**这一步漏了，还原后就只剩 groups.json + settings.json，所有连接都读不到配置。** |
-| 配置目录 | 以 `connections/<id>.json` 独立文件为准。`groups.json` 里上一次还原残留的内联 `config` 不采信：找不到独立文件时清空它并报 `missing_connection_config`。 |
+| 备份文件（信封） | `snapshot.connections[].config` 内联。`decodeBackupEnvelope` 会把它读出来，还原时 `renderBackupConfigFiles` 据此写回 `connections/<id>.json`。**这一步漏了，还原后就只剩 groups.json + connections.json + settings.json，所有连接都读不到配置。** |
+| 配置目录 | 以 `connections/<id>.json` 独立文件为准。索引里上一次还原残留的内联 `config` 不采信：找不到独立文件时清空它并报 `missing_connection_config`。 |
 
-上面那份快照渲染出的文件：
+连接索引同样有两个存放位置，规则也一样是"新文件为准 + legacy 回退"：
+
+| 来源 | 连接索引从哪读 |
+| --- | --- |
+| 配置目录（新格式） | `connections.json`。`groups.json` 里那段 legacy `connections` 只补它没有的 id；下次写盘写的是合并后的那一份，legacy 就此消失（**双读单写**，这条回退就是迁移通道，没有独立的迁移器）。 |
+| 配置目录（老格式） | 只有 `groups.json` 里那段内联索引——`connections.json` **不存在不是错误**，不产生任何 issue。它读不出（空文件 / 坏 JSON）才提醒一句，并且照样回落到 legacy：坏的 `connections.json` 绝不能把 `groups.json` 一起废掉。 |
+| 备份文件（信封） | `snapshot.connections` 内联，没有第二层文件；`parseSnapshotParts` 的第二个入参传 `undefined`。 |
+
+上面那份快照渲染出的文件（就是 `renderBackupConfigFiles` 的返回顺序）：
 
 ```
-groups.json
-settings.json
-connections/aB3xK9qL.json
+settings.json                    # 谁也不引用它，放最前
+connections/aB3xK9qL.json        # 连接正文
+connections.json                 # 连接索引（引用正文文件）
+groups.json                      # 分组（引用索引里的 id）——引用方永远最后写
 ```
+
+写序和 `ConfigModel` 那条不变量是同一条：`connections/<id>.json` → `connections.json` → `groups.json`。
+中途被杀掉最多留下一份没人引用的正文（报 `orphan_connection_config`），不会留下一份引用了不存在东西的索引。
 
 `groups.json` 的内容：
 
@@ -153,7 +176,14 @@ connections/aB3xK9qL.json
       "name": "Subscription",
       "connections": []
     }
-  ],
+  ]
+}
+```
+
+`connections.json` 的内容（`groups.connections` 里那些 id 的定义处）：
+
+```json
+{
   "connections": [
     {
       "id": "aB3xK9qL",
@@ -173,8 +203,8 @@ connections/aB3xK9qL.json
 
 两点需要知道：
 
-- 写回的 `groups.json` 里每个连接会**多带一份 `config`**（`IBackupConnection` 的完整形状）。这不影响正确性：`Connection.Fill()` 只读 `id` / `name` / `metadata`，运行期仍从 `connections/<id>.json` 读，而且下一次 `saveConfigurations()` 会把内联的那份去掉。`collectBackupSnapshot()` 也只把它当缓存：独立文件在就用独立文件覆盖，独立文件不在就清空它并报 `missing_connection_config`，所以两个方向都稳定。
-- `config` 缺失的连接不会生成 `connections/*.json`，只留一条 `missing_connection_config` 提醒。
+- 写回的 `connections.json` 里每个连接会**多带一份 `config`**（`IBackupConnection` 的完整形状）。这不影响正确性：`Connection.Fill()` 只读 `id` / `name` / `metadata`，运行期正文始终从 `connections/<id>.json` 读。`collectBackupSnapshot()` 也只把它当缓存：独立文件在就用独立文件覆盖，独立文件不在就清空它并报 `missing_connection_config`，所以两个方向都稳定。保留完整形状是为了不在这里再造一遍索引的字段表。
+- `config` 缺失的连接不会生成 `connections/*.json`，只留一条 `missing_connection_config` 提醒；但它在 `connections.json` 里的那条索引照常写。
 
 ### 3.3 备份文件名
 
@@ -190,7 +220,9 @@ connections/aB3xK9qL.json
 
 `importBackupFromUri(uri)`：读文件 → `decodeBackupEnvelope`（不可用直接失败，本机数据不动）→ `renderBackupConfigFiles` 写回配置目录（写失败即中止，已写出的文件不回滚）→ 刷新 `backup.json` → `ConfigManager.reloadConfigurations()` 把新数据推进内存并通知界面重建。
 
-导入是**覆盖**语义，不是合并：备份里没有的分组和连接会从 `groups.json` 中消失。磁盘上遗留的 `connections/*.json` 不会被删除，但它们不再被引用，因此不可见。正在运行的内核不会自动重启，新配置在下次启动 VPN 时生效。
+导入是**覆盖**语义，不是合并：备份里没有的分组会从 `groups.json` 中消失，备份里没有的连接会从
+`connections.json` 中消失（两份索引都是整体重写）。磁盘上遗留的 `connections/*.json` 不会被删除，
+但它们不再被任何索引引用，因此不可见。正在运行的内核不会自动重启，新配置在下次启动 VPN 时生效。
 
 ### 4.3 系统级
 
@@ -207,10 +239,13 @@ connections/aB3xK9qL.json
 | --- | --- |
 | `sourceVersion.code > 当前 versionCode` | `keep` —— 数据来自更新的版本，不能用旧版本的序列化器去重写它 |
 | 快照不可用（缺 `backup.json` 或其中有 fatal），但 `groups.json` 可用 | `keep` —— 保留框架已经恢复好的文件 |
-| 快照不可用，且 `groups.json` 也不可用 | `reset` —— 删掉 `groups.json` 和 `backup.json`，应用下次启动时按默认分组重建 |
-| 快照可用且无 fatal | `repair` —— 用快照重写 `groups.json` / `settings.json` / `connections/*.json` |
+| 快照不可用，且 `groups.json` 也不可用 | `reset` —— 删掉 `groups.json`、`connections.json` 和 `backup.json`，应用下次启动时按默认分组重建。**连接索引必须一起删**：它是 groups.json 的下一跳（groups 引用索引、索引引用正文），留着它，"推倒重来"就会把旧索引读回来。正文不删：没有索引引用它们，它们只是孤儿——与既有约定一致。 |
+| 快照可用且无 fatal | `repair` —— 用快照重写 `settings.json` / `connections/*.json` / `connections.json` / `groups.json`（就是上面那份清单与写序） |
 
-判定 `groups.json` 是否「可用」= 能解析出至少一个分组（`isGroupsFileUsable`）。
+判定 `groups.json` 是否「可用」= 能解析出至少一个分组（`isGroupsFileUsable`）。这条判定的语义没有随索引拆分变化，
+而且它**只问 `groups.json` 那一份文件**（调 `parseSnapshotParts` 时第二个入参传 `undefined`）：新格式的
+groups.json 里本来就没有 `connections` 段，那才是常态，必须判可用；连接索引缺失或坏掉，同样不构成
+"groups.json 不可用"的理由——否则一次正常的还原会被无端推倒重来。
 
 ## 6. 问题码
 
@@ -218,23 +253,23 @@ connections/aB3xK9qL.json
 
 | code | fatal | 含义与处理 |
 | --- | --- | --- |
-| `not_json` | 读备份文件时是；配置目录里 `settings.json` 坏掉时否 | 空文件或不是合法 JSON |
+| `not_json` | 读备份文件时是；配置目录里 `settings.json` 或 `connections.json` 坏掉时否 | 空文件或不是合法 JSON。`connections.json` 读不出时 detail 会写明回落到 `groups.json` 里那段 legacy 索引，并且不影响 `groups.json` 那一份的解析 |
 | `not_backup` | 是 | 不是 Hv2ray 的备份：`format` 不对、没有 `version`、或 payload 读不动 |
 | `format_too_new` | 是 | 备份格式比当前构建新 |
 | `format_too_old` | 是 | 低于 `BACKUP_MIN_SUPPORTED_VERSION` |
 | `no_groups_file` | 是 | 没有 `groups.json`，或信封里没有 `snapshot` |
 | `invalid_group` | 否 | 条目没有 `id`，跳过该条目 |
-| `duplicated_group` / `duplicated_connection` | 否 | 同一个 id 出现多次，只保留第一个 |
-| `unknown_connection` | 否 | 分组引用了不存在的连接，去掉这个引用，其余数据保留 |
-| `missing_connection_config` | 否 | 连接没有配置文件，或该文件不是合法 JSON |
-| `orphan_connection_config` | 否 | `connections/` 下有文件不被 `groups.json` 引用，不纳入备份 |
+| `duplicated_group` / `duplicated_connection` | 否 | 同一个 id 在**同一份来源里**出现多次，只保留第一个。跨来源的同 id 不算重复——半迁移状态本来就有两份（`connections.json` 与 legacy 段），按"前面的赢"合并，不报 issue |
+| `unknown_connection` | 否 | 分组引用了索引里没有的 id，去掉这个引用，其余数据保留 |
+| `missing_connection_config` | 否 | 索引里的连接没有配置文件，或该文件不是合法 JSON |
+| `orphan_connection_config` | 否 | `connections/` 下有文件不被**连接索引**引用，不纳入备份。detail 里的措辞就是 `… is not referenced by connections.json`（索引只来自老格式的 legacy 段时这句仍然这么写，指的是那一份合并后的索引）；code 与 fatal 都没变 |
 
 ## 7. 用例位置
 
 | 位置 | 覆盖 | 要不要设备状态 |
 | --- | --- | --- |
-| `../../../../ohosTest/ets/test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑 | 不要：只调用 `BackupModel` 的函数 |
-| `../../../../ohosTest/ets/test/BackupStore.test.ets` | 真实沙箱文件的收集、快照写入、修复/保留/重置、以及经过 `ConfigManager` 的端到端导出导入 | 要 |
+| `../../../../ohosTest/ets/test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑；索引的两个来源（只读 legacy、只读 `connections.json`、两份都在时以新文件为准、两份都缺就是空索引）、渲染出的那份清单与写序、坏掉的 `connections.json` 不连带废掉 `groups.json`、缺这个文件不算 issue | 不要：只调用 `BackupModel` 的函数 |
+| `../../../../ohosTest/ets/test/BackupStore.test.ets` | 真实沙箱文件的收集（白名单收得到 `connections.json`）、快照写入、修复/保留/重置（reset 删 `groups.json` + `connections.json` + `backup.json`）、`isGroupsFileUsable` 对没有 connections 段的 groups.json 仍判可用、以及经过 `ConfigManager` 的端到端导出导入 | 要 |
 
 两个文件都在测试模块里，跑法一样：`devecocli build --modules entry@ohosTest` 编译，
 `hdc shell aa test -b me.moody.hv2ray -m entry_test -s unittest OpenHarmonyTestRunner` 执行
@@ -248,3 +283,9 @@ connections/aB3xK9qL.json
 读的就是 `ConfigManager.configDirPath`，换目录对它们自动生效。
 
 改格式时两边都要过：新增 `version` 分支就补一条「过新/过旧」的用例，改修复规则就补对应的 `planBackupRestore` 用例。
+**连接索引的来源规则横跨四个用例文件**：动 `indexSourcesOf` / `parseSnapshotParts` 的签名 /
+`renderBackupConfigFiles` / `listConfigFiles` 的顶层白名单 / reset 分支里删哪些文件，除了上面这两个文件，
+还要 `../../../../ohosTest/ets/test/ConfigModel.test.ets`（纯层里那条同源的规则：双读、优先新文件、
+坏一份不带崩另一份、两份索引各只写一次）与 `../../../../ohosTest/ets/test/ConfigManager.test.ets`
+（真实目录上 `loadConfigurations()` → `saveConfigurations()` 那两步就是迁移执行点，加落盘顺序）一起过。
+这四个文件是成对的：纯层钉规则本身，沙箱层钉这条规则真的落到磁盘上（AGENTS.md §7.4 是同一条要求）。

@@ -17,6 +17,7 @@ import {
     BackupRestoreAction,
     CONSOLIDATED_BACKUP_FILE,
     CONNECTIONS_DIR,
+    CONNECTIONS_INDEX_FILE,
     connectionConfigPath,
     decodeBackupEnvelope,
     fatalIssuesOf,
@@ -77,13 +78,34 @@ async function writeFixture(relative: string, content: string): Promise<void> {
     await writeTextFile(content, full);
 }
 
+/** 旧格式：索引还内联在 groups.json 里（升级前的配置目录、以及老备份摊出来的文件就是这个形状）。 */
 function groupsWithConnection(connectionId: string): string {
     return '{ "groups": [{ "id": "default", "name": "Default", "connections": ["' + connectionId + '"] }],' +
         ' "connections": [{ "id": "' + connectionId + '", "name": "node-a",' +
         ' "metadata": { "subscription": "https://example.test/sub" } }] }';
 }
 
+/** 新格式的 groups.json：只剩 groups，没有顶层 connections 段。 */
+function groupsOnlyFixture(connectionId: string): string {
+    return '{ "groups": [{ "id": "default", "name": "Default", "connections": ["' + connectionId + '"] }] }';
+}
+
+/** 新格式的连接索引：单独一份 connections.json（与目录 connections/ 只差一个字符）。 */
+function indexFixture(connectionId: string): string {
+    return '{ "connections": [{ "id": "' + connectionId + '", "name": "node-a",'
+        + ' "metadata": { "subscription": "https://example.test/sub" } }] }';
+}
+
+/** 这一版 ConfigModel 落盘的形状，也是备份必须原样收走的形状。 */
 async function seedConfigDir(): Promise<void> {
+    await writeFixture(GROUPS_FILE, groupsOnlyFixture('c1'));
+    await writeFixture(CONNECTIONS_INDEX_FILE, indexFixture('c1'));
+    await writeFixture(SETTINGS_FILE, '{ "mtu": 1420 }');
+    await writeFixture(connectionConfigPath('c1'), '{ "remarks": "node-a", "server": "example.test" }');
+}
+
+/** 升级前的形状：只有 groups.json 里那一段索引，没有 connections.json。 */
+async function seedLegacyConfigDir(): Promise<void> {
     await writeFixture(GROUPS_FILE, groupsWithConnection('c1'));
     await writeFixture(SETTINGS_FILE, '{ "mtu": 1420 }');
     await writeFixture(connectionConfigPath('c1'), '{ "remarks": "node-a", "server": "example.test" }');
@@ -104,7 +126,8 @@ async function snapshotRealConfigDir(dir: string): Promise<string> {
         return `<cannot list ${dir}>`;
     }
     let snapshot = 'files: ' + names.join(',') + '\n';
-    for (const name of [GROUPS_FILE, SETTINGS_FILE]) {
+    // 三份顶层文件都算：只比 groups.json 的话，"索引被写到别处去了"这种盖掉用户数据的方式看不出来。
+    for (const name of [GROUPS_FILE, CONNECTIONS_INDEX_FILE, SETTINGS_FILE]) {
         const content = await readFullFile(dir + '/' + name);
         snapshot += name + ': ' + (content === undefined ? '<missing>' : content) + '\n';
     }
@@ -135,23 +158,58 @@ export default function backupStoreTest() {
                 await writeFixture(CONSOLIDATED_BACKUP_FILE, '{"not a config": true}');
 
                 const files = await listConfigFiles(scratchDir);
-                expect(files.length).assertEqual(3);
+                // 顶层白名单里必须有 connections.json：漏了它，备份信封里就没有索引，
+                // 还原后 connections/ 下面全是没人引用的正文。
+                expect(files.length).assertEqual(4);
                 let sawSnapshot = false;
+                let sawIndex = false;
                 for (const file of files) {
                     if (file.path === CONSOLIDATED_BACKUP_FILE) {
                         sawSnapshot = true;
                     }
+                    if (file.path === CONNECTIONS_INDEX_FILE) {
+                        sawIndex = true;
+                    }
                 }
                 expect(sawSnapshot).assertFalse();
+                expect(sawIndex).assertTrue();
 
                 const collected = await readConfigSnapshot(scratchDir);
                 expect(fatalIssuesOf(collected.issues).length).assertEqual(0);
+                expect(collected.issues.length).assertEqual(0);
                 expect(collected.snapshot.groups[0].id).assertEqual('default');
+                expect(collected.snapshot.connections.length).assertEqual(1);
+                expect(collected.snapshot.connections[0].name).assertEqual('node-a');
                 const config = collected.snapshot.connections[0].config;
                 expect(config !== undefined).assertTrue();
                 if (config !== undefined) {
                     expect((config as Record<string, string>)['server']).assertEqual('example.test');
                 }
+                done();
+            });
+
+        it('collects_a_legacy_config_dir_without_a_connections_index', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 升级前的目录：没有 connections.json 不是错误，索引从 groups.json 里那段读出来。
+                await resetScratch();
+                await seedLegacyConfigDir();
+
+                const files = await listConfigFiles(scratchDir);
+                expect(files.length).assertEqual(3);
+                let sawIndex = false;
+                for (const file of files) {
+                    if (file.path === CONNECTIONS_INDEX_FILE) {
+                        sawIndex = true;
+                    }
+                }
+                expect(sawIndex).assertFalse();
+
+                const collected = await readConfigSnapshot(scratchDir);
+                expect(collected.issues.length).assertEqual(0);
+                expect(collected.snapshot.connections.length).assertEqual(1);
+                expect(collected.snapshot.connections[0].name).assertEqual('node-a');
+                const metadata = collected.snapshot.connections[0].metadata as Record<string, string>;
+                expect(metadata['subscription']).assertEqual('https://example.test/sub');
                 done();
             });
 
@@ -176,8 +234,12 @@ export default function backupStoreTest() {
                     done();
                     return;
                 }
+                // 信封里的 snapshot 形状没变（索引照旧内联在这一层），所以 BACKUP_FORMAT_VERSION 不用升。
                 expect(envelope.snapshot.groups.length).assertEqual(1);
+                expect(envelope.snapshot.groups[0].connections[0]).assertEqual('c1');
+                expect(envelope.snapshot.connections.length).assertEqual(1);
                 expect(envelope.snapshot.connections[0].name).assertEqual('node-a');
+                expect(envelope.snapshot.connections[0].config !== undefined).assertTrue();
                 done();
             });
 
@@ -187,14 +249,18 @@ export default function backupStoreTest() {
                 await seedConfigDir();
                 await writeConsolidatedBackup(scratchDir);
                 await fs.unlink(pathOf(GROUPS_FILE));
+                await fs.unlink(pathOf(CONNECTIONS_INDEX_FILE));
                 expect(exists(GROUPS_FILE)).assertFalse();
 
                 const outcome = await restoreSystemBackup(scratchDir, OLD_APP);
                 expect(outcome.plan.action).assertEqual(BackupRestoreAction.Repair);
                 expect(outcome.applied).assertTrue();
                 expect(exists(GROUPS_FILE)).assertTrue();
+                // 修复要两份索引都落回去：只写 groups.json 的话，下一次启动没有索引可用（正文全成孤儿）。
+                expect(exists(CONNECTIONS_INDEX_FILE)).assertTrue();
 
                 const restored = await readConfigSnapshot(scratchDir);
+                expect(restored.issues.length).assertEqual(0);
                 expect(restored.snapshot.groups[0].connections[0]).assertEqual('c1');
                 expect(restored.snapshot.connections[0].config !== undefined).assertTrue();
                 done();
@@ -219,11 +285,79 @@ export default function backupStoreTest() {
             async (done: Function): Promise<void> => {
                 await resetScratch();
                 await writeFixture(GROUPS_FILE, 'this is not JSON');
+                await writeFixture(CONNECTIONS_INDEX_FILE, indexFixture('c1'));
+                expect(exists(CONNECTIONS_INDEX_FILE)).assertTrue();
 
                 const outcome = await restoreSystemBackup(scratchDir, OLD_APP);
                 expect(outcome.plan.action).assertEqual(BackupRestoreAction.Reset);
                 expect(outcome.applied).assertTrue();
+                // 推倒重来要连连接索引一起删：留着它，下次启动读回来的还是旧的那一份，
+                // 而新的 groups.json 是空索引——"彻底"就没了。正文不删（没人引用它们，只是孤儿）。
                 expect(exists(GROUPS_FILE)).assertFalse();
+                expect(exists(CONNECTIONS_INDEX_FILE)).assertFalse();
+                expect(exists(CONSOLIDATED_BACKUP_FILE)).assertFalse();
+                done();
+            });
+
+        it('keeps_a_restored_new_format_groups_file_without_an_index_section', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // isGroupsFileUsable 的判定语义没变：能解析出至少一个分组就算可用。
+                // 新格式的 groups.json 里**没有** connections 段，也必须判可用（否则一次正常还原会被推倒重来）。
+                await resetScratch();
+                await writeFixture(GROUPS_FILE, groupsOnlyFixture('c1'));
+                await writeFixture(CONNECTIONS_INDEX_FILE, indexFixture('c1'));
+                await writeFixture(connectionConfigPath('c1'), '{ "remarks": "node-a" }');
+
+                const outcome = await restoreSystemBackup(scratchDir, OLD_APP);
+                expect(outcome.plan.action).assertEqual(BackupRestoreAction.Keep);
+                expect(outcome.applied).assertFalse();
+                expect(exists(GROUPS_FILE)).assertTrue();
+                expect(exists(CONNECTIONS_INDEX_FILE)).assertTrue();
+                done();
+            });
+
+        it('a_broken_index_file_does_not_make_the_groups_file_unusable', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 同一处判定的另一面：连接索引坏不坏、在不在，都不构成"groups.json 不可用"的理由——
+                // isGroupsFileUsable 只问那份文件。
+                await resetScratch();
+                await writeFixture(GROUPS_FILE, groupsOnlyFixture('c1'));
+                await writeFixture(CONNECTIONS_INDEX_FILE, '{ oops');
+
+                const outcome = await restoreSystemBackup(scratchDir, OLD_APP);
+                expect(outcome.plan.action).assertEqual(BackupRestoreAction.Keep);
+                expect(outcome.applied).assertFalse();
+                expect(exists(GROUPS_FILE)).assertTrue();
+                done();
+            });
+
+        it('prefers_connections_json_when_the_real_directory_has_both', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 半迁移状态（升级后还没跑过 saveConfigurations、或人手改过）：两份索引都在，
+                // 以 connections.json 为准，groups.json 里那段只补它没有的 id。这条与
+                // ConfigManager.test.ets 里读盘的那条是同一个规则，只是走备份这条路——两边不同源就会
+                // 出现"界面上有这条连接、导出里没有"。
+                await resetScratch();
+                await writeFixture(GROUPS_FILE,
+                    '{ "groups": [{ "id": "default", "name": "Default", "connections": ["c1", "c2"] }],'
+                    + ' "connections": [{ "id": "c1", "name": "stale-in-groups" },'
+                    + ' { "id": "c2", "name": "legacy-only" }] }');
+                await writeFixture(CONNECTIONS_INDEX_FILE,
+                    '{ "connections": [{ "id": "c1", "name": "from-connections-json" }] }');
+                await writeFixture(connectionConfigPath('c1'), '{ "remarks": "node-a" }');
+                await writeFixture(connectionConfigPath('c2'), '{ "remarks": "node-b" }');
+
+                const collected = await readConfigSnapshot(scratchDir);
+                expect(fatalIssuesOf(collected.issues).length).assertEqual(0);
+                expect(collected.snapshot.connections.length).assertEqual(2);
+                expect(collected.snapshot.connections[0].id).assertEqual('c1');
+                expect(collected.snapshot.connections[0].name).assertEqual('from-connections-json');
+                expect(collected.snapshot.connections[1].id).assertEqual('c2');
+                expect(collected.snapshot.connections[1].name).assertEqual('legacy-only');
+                // 两条引用都在索引里，所以不会被裁成 unknown_connection。
+                expect(collected.snapshot.groups[0].connections.length).assertEqual(2);
+                expect(hasIssueCode(collected.issues, BackupIssueCode.UnknownConnection)).assertFalse();
+                expect(hasIssueCode(collected.issues, BackupIssueCode.DuplicatedConnection)).assertFalse();
                 done();
             });
 
@@ -324,6 +458,8 @@ export default function backupStoreTest() {
 
                 const exported = await exportBackupToUri(backupFilePath);
                 expect(exported.ok).assertTrue();
+                // 导出的条数来自**索引**：这一版起索引在 connections.json 里，收集时漏了它这里就是 0
+                // （正文文件被报成孤儿），下面那条"从备份里找回被删掉的连接"也就没有可找回的东西。
                 expect(exported.connectionCount >= 1).assertTrue();
                 expect(exported.groupCount >= 1).assertTrue();
 

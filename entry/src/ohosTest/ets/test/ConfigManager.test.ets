@@ -6,6 +6,9 @@
  * 这一层的契约只有碰文件才成立：先删后写、写失败只回布尔、删除失败不影响布尔、
  * loadConfigurations 不通知而 reloadConfigurations 通知、settings.json 只在写成功之后才推进内存、
  * 以及任何一次改动落到磁盘之后不留"索引指向不存在的正文"或"正文不被任何索引引用"。
+ * 连接索引拆成独立的 connections.json 之后，只有磁盘才测得出的部分多了三件：**老格式（索引内联在
+ * groups.json 里）经 load → save 这两步迁到两份文件且索引一条不丢**（迁移没有独立的执行点，
+ * 读侧的回退通道就是它）、两份都在时以 connections.json 为准、坏一份不带崩另一份。
  * 另外还有一件只有真机才测得了的事：连接族属那份**只在进程内**的缓存（它不落盘，所以磁盘上没有
  * 第二处真相）——首轮回填并只读一次正文、写正文时跟着更新、删正文时清条目、重载时整片清空。
  * 决策与记录格式的用例在 ConfigModel.test.ets，这里不重复；这里只补只有磁盘才有的部分。
@@ -30,6 +33,7 @@ import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 import {
     BackupIssueCode,
     CONNECTIONS_DIR,
+    CONNECTIONS_INDEX_FILE,
     connectionConfigPath,
     GROUPS_FILE,
     hasIssueCode,
@@ -134,7 +138,9 @@ async function snapshotDir(dir: string): Promise<string> {
         return `<cannot list ${dir}>`;
     }
     let snapshot = 'files: ' + names.join(',') + '\n';
-    for (const name of [GROUPS_FILE, SETTINGS_FILE]) {
+    // 三份顶层文件都要进快照：连接索引拆出来之后漏掉 connections.json，
+    // "用户的配置目录一个字都没变"那条保证就少看了一个文件。
+    for (const name of [GROUPS_FILE, CONNECTIONS_INDEX_FILE, SETTINGS_FILE]) {
         const content = await readFullFile(dir + '/' + name);
         snapshot += name + ': ' + (content === undefined ? '<missing>' : content) + '\n';
     }
@@ -173,16 +179,109 @@ export default function configManagerTest() {
             async (done: Function): Promise<void> => {
                 // loadConfigurations 只建目录、不写文件：把默认组落到磁盘是
                 // EntryAbility.onCreate 里紧跟着那一步 saveConfigurations 的职责（两条时序别混）。
+                // 拆出 connections.json 之后这句对两份都成立——load 一份都不写。
                 expect(fileExists(GROUPS_FILE)).assertFalse();
+                expect(fileExists(CONNECTIONS_INDEX_FILE)).assertFalse();
                 expect(Array.from(ConfigManager.allGroups.keys()).join(','))
                     .assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
 
                 expect(await ConfigManager.saveConfigurations()).assertTrue();
+                // saveConfigurations 现在写两份索引（connections.json 在前、groups.json 在后）：
+                // 空索引也要落一份文件，否则"首启两份都没有"和"两份都有但索引是空的"这两种磁盘
+                // 形状在读侧就没有区别，迁移矩阵里那一格就没人钉。
                 expect(fileExists(GROUPS_FILE)).assertTrue();
+                expect(fileExists(CONNECTIONS_INDEX_FILE)).assertTrue();
                 const groupsText = await readConfigText(GROUPS_FILE);
                 expect(groupsText.includes(`"${DEFAULT_GROUP_ID}"`)).assertTrue();
                 // 每个组都带一个 address 为空串的订阅槽：groups.json 因此始终自描述。
                 expect(groupsText.includes('"subscription": {')).assertTrue();
+                // groups.json 里不再内联连接索引（顶层那个键；组里的成员数组同名，按缩进区分）。
+                expect(groupsText.includes('\n  "connections":')).assertFalse();
+                const indexText = await readConfigText(CONNECTIONS_INDEX_FILE);
+                expect(indexText.includes('"connections": []')).assertTrue();
+                done();
+            });
+
+        it('migrates_a_legacy_groups_json_into_the_two_index_files', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 迁移矩阵里最要紧的一格：真机上现存的只有老格式（索引内联在 groups.json 里）。
+                // 冷启动的 load → save 这两步就是执行点，没有独立的迁移器——读侧的回退通道本身就是迁移通道。
+                await writeTextFile('{"groups":[{"id":"default","name":"Default","connections":["legacy-a",'
+                    + '"legacy-b"]},{"id":"legacy-it","name":"Legacy It","connections":[]}],'
+                    + '"connections":[{"id":"legacy-a","name":"legacy node a","metadata":{}},'
+                    + '{"id":"legacy-b","name":"legacy node b","metadata":{}}]}', configPath(GROUPS_FILE));
+                await ConfigManager.reloadConfigurations();
+
+                // 第一步：老格式读进来，索引完整（这一句挡的就是 P1-0 那个 .length 抛）。
+                expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('legacy-a,legacy-b');
+                expect(ConfigManager.getConnection('legacy-a')?.name).assertEqual('legacy node a');
+                expect(ConfigManager.getConnection('legacy-b')?.name).assertEqual('legacy node b');
+                expect(ConfigManager.allGroups.get('legacy-it')?.name).assertEqual('Legacy It');
+                expect(fileExists(CONNECTIONS_INDEX_FILE)).assertFalse();
+
+                // 第二步：落盘写成两份。此后 groups.json 只剩 groups，索引在 connections.json。
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                const groupsText = await readConfigText(GROUPS_FILE);
+                const indexText = await readConfigText(CONNECTIONS_INDEX_FILE);
+                expect(groupsText.includes('\n  "connections":')).assertFalse();
+                expect(indexText.includes('"id": "legacy-a"')).assertTrue();
+                expect(indexText.includes('"name": "legacy node b"')).assertTrue();
+
+                // 第三步：再读一遍，索引一条没丢、名字也没漂——这才是"搬家不改语义"。
+                // （ConfigManager 不交 allConnections 这个 Map，"一条没丢"只能按 id 逐条点名 +
+                // 按组的成员列表对：这两句合起来就是索引完整。）
+                await ConfigManager.reloadConfigurations();
+                expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('legacy-a,legacy-b');
+                expect(ConfigManager.getConnection('legacy-a')?.name).assertEqual('legacy node a');
+                expect(ConfigManager.getConnection('legacy-b')?.name).assertEqual('legacy node b');
+                expect(ConfigManager.allGroups.get('legacy-it')?.name).assertEqual('Legacy It');
+                expect(groupById('legacy-it')?.connections.length).assertEqual(0);
+                done();
+            });
+
+        it('prefers_the_connections_index_over_a_stale_legacy_section', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 半迁移状态（两份都有、内容已经漂了）：以 connections.json 为准，
+                // legacy 只补它没有的 id。磁盘上真能出现这种形状——上次写一半失败过。
+                await writeTextFile('{"groups":[{"id":"default","name":"Default","connections":["both",'
+                    + '"only-legacy"]}],"connections":[{"id":"both","name":"from groups","metadata":{}},'
+                    + '{"id":"only-legacy","name":"only legacy","metadata":{}}]}', configPath(GROUPS_FILE));
+                await writeTextFile('{"connections":[{"id":"both","name":"from index","metadata":{}}]}',
+                    configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.getConnection('both')?.name).assertEqual('from index');
+                expect(ConfigManager.getConnection('only-legacy')?.name).assertEqual('only legacy');
+                // 下次落盘把合并后的那份整体写到新文件里，legacy 那段就此消失。
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                const indexText = await readConfigText(CONNECTIONS_INDEX_FILE);
+                expect(indexText.includes('"name": "from index"')).assertTrue();
+                expect(indexText.includes('"name": "only legacy"')).assertTrue();
+                expect((await readConfigText(GROUPS_FILE)).includes('\n  "connections":')).assertFalse();
+                done();
+            });
+
+        it('survives_a_broken_connections_index_without_losing_the_groups', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 磁盘上的 connections.json 被改坏 / 写坏：只影响它自己。
+                // groups.json 照常可用，索引回落到 groups.json 里那段 legacy（老配置本来就只有那一处）。
+                await writeTextFile('{"groups":[{"id":"default","name":"Default","connections":["one"]},'
+                    + '{"id":"broken-it","name":"Broken It","connections":[]}],'
+                    + '"connections":[{"id":"one","name":"only legacy node","metadata":{}}]}', configPath(GROUPS_FILE));
+                await writeTextFile('{ oops', configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.allGroups.get('broken-it')?.name).assertEqual('Broken It');
+                expect(ConfigManager.getConnection('one')?.name).assertEqual('only legacy node');
+                expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('one');
+
+                // 反过来：connections.json 坏 + groups.json 里没有 legacy 段，也只是没有索引，
+                // 不能把分组一起带崩（两份解析彼此独立）。
+                await writeTextFile('{"groups":[{"id":"default","name":"Default","connections":[]},'
+                    + '{"id":"broken-it","name":"Broken It","connections":[]}]}', configPath(GROUPS_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.allGroups.get('broken-it')?.name).assertEqual('Broken It');
+                // 没有索引来源就是没有：上一半里读到的那条 id 这次取不到（ConfigManager 不交
+                // allConnections 这个 Map，所以只能按 id 点名）。
+                expect(ConfigManager.getConnection('one')).assertUndefined();
                 done();
             });
 
@@ -196,14 +295,30 @@ export default function configManagerTest() {
                 expect(connId.length > 0).assertTrue();
 
                 // 索引写成功的时候它指向的正文必须已经在磁盘上（写计划里正文排在前面）。
+                // 拆出 connections.json 之后这条写序变成三段：正文 → connections.json → groups.json，
+                // 两份索引里 groups.json 是引用方（它按成员 id 指着索引），所以它永远最后写。
                 expect(fileExists(connectionConfigPath(connId))).assertTrue();
+                expect(fileExists(CONNECTIONS_INDEX_FILE)).assertTrue();
                 const groupsText = await readConfigText(GROUPS_FILE);
                 expect(groupsText.includes(`"${connId}"`)).assertTrue();
+                const indexText = await readConfigText(CONNECTIONS_INDEX_FILE);
+                expect(indexText.includes(`"id": "${connId}"`)).assertTrue();
+                expect(indexText.includes(`"${NODE_NAME}"`)).assertTrue();
                 // 归属只有一处判据：从连接能找回它所在的组。
                 expect(ConfigManager.getGroupOfConnection(connId)?.id).assertEqual(DEFAULT_GROUP_ID);
 
                 // 备份侧按同一批路径词汇读：任何一条 issue 都是"两处不同源"的证据。
+                // 从这一版起 groups.json 里没有索引了，所以这三条只有在"备份把 connections.json 收走并
+                // 当作索引的第一来源"时才成立：漏收就是 unknown_connection（组引用了一条索引里没有的 id）
+                // 加 orphan_connection_config（正文没人引用），下面那条正向断言也会是空的。
                 const collected = await readConfigSnapshot(configDir);
+                let indexReachedBackup = false;
+                for (const connection of collected.snapshot.connections) {
+                    if (connection.id === connId) {
+                        indexReachedBackup = true;
+                    }
+                }
+                expect(indexReachedBackup).assertTrue();
                 expect(hasIssueCode(collected.issues, BackupIssueCode.UnknownConnection)).assertFalse();
                 expect(hasIssueCode(collected.issues, BackupIssueCode.MissingConnectionConfig)).assertFalse();
                 expect(hasIssueCode(collected.issues, BackupIssueCode.OrphanConnectionConfig)).assertFalse();
@@ -228,6 +343,8 @@ export default function configManagerTest() {
                 expect(await ConfigManager.removeConnection(connId)).assertTrue();
                 expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('');
                 expect((await readConfigText(GROUPS_FILE)).includes(`"${connId}"`)).assertFalse();
+                // 索引那份也一样：删掉的连接不能只从 groups.json 里消失。
+                expect((await readConfigText(CONNECTIONS_INDEX_FILE)).includes(`"id": "${connId}"`)).assertFalse();
                 expect(ConfigManager.getConnection(connId)).assertUndefined();
                 done();
             });
@@ -501,17 +618,24 @@ export default function configManagerTest() {
 
                 expect(await ConfigManager.renameConnection(connId, 'cm-it-node-renamed')).assertTrue();
                 expect(await ConfigManager.renameGroup(groupA.id, 'cm-it-a-renamed')).assertTrue();
+                // 拆文件之后"名字存在哪一份"是分开的：连接名在 connections.json，组名在 groups.json。
+                // 这两句各自钉住自己那一份——改连接名不该去动 groups.json，反之也一样。
                 const groupsText = await readConfigText(GROUPS_FILE);
-                expect(groupsText.includes('"cm-it-node-renamed"')).assertTrue();
+                const indexText = await readConfigText(CONNECTIONS_INDEX_FILE);
+                expect(indexText.includes('"name": "cm-it-node-renamed"')).assertTrue();
+                expect(indexText.includes(`"id": "${connId}"`)).assertTrue();
                 expect(groupsText.includes('"cm-it-a-renamed"')).assertTrue();
-                expect(groupsText.includes(`"id": "${connId}"`)).assertTrue();
+                expect(groupsText.includes('"cm-it-node-renamed"')).assertFalse();
+                expect(groupsText.includes(`"id": "${connId}"`)).assertFalse();
                 expect(ConfigManager.getConnection(connId)?.name).assertEqual('cm-it-node-renamed');
 
-                // 改正文只重写那一个文件：id 与索引都不该动（订阅更新靠的就是这条不变量）。
-                const before = await readConfigText(GROUPS_FILE);
+                // 改正文只重写那一个文件：id 与两份索引都不该动（订阅更新靠的就是这条不变量）。
+                const groupsBefore = await readConfigText(GROUPS_FILE);
+                const indexBefore = await readConfigText(CONNECTIONS_INDEX_FILE);
                 expect(await ConfigManager.updateConnectionContent(connId, connectionRoot('g.example')))
                     .assertTrue();
-                expect(await readConfigText(GROUPS_FILE)).assertEqual(before);
+                expect(await readConfigText(GROUPS_FILE)).assertEqual(groupsBefore);
+                expect(await readConfigText(CONNECTIONS_INDEX_FILE)).assertEqual(indexBefore);
                 const loaded = await ConfigManager.loadConnectionFromFile(connId);
                 expect(loaded !== undefined).assertTrue();
                 if (loaded !== undefined) {
