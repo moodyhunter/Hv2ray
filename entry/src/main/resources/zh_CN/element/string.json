@@ -421,6 +421,78 @@
       "value": "备份中没有可还原的配置"
     },
     {
+      "name": "groups_title",
+      "value": "分组管理"
+    },
+    {
+      "name": "menu_group_manage",
+      "value": "管理分组"
+    },
+    {
+      "name": "btn_new_group",
+      "value": "新建分组"
+    },
+    {
+      "name": "menu_group_rename",
+      "value": "重命名分组"
+    },
+    {
+      "name": "menu_group_delete",
+      "value": "删除分组"
+    },
+    {
+      "name": "field_group_name",
+      "value": "分组名称"
+    },
+    {
+      "name": "field_subscription_address",
+      "value": "订阅地址"
+    },
+    {
+      "name": "group_no_subscription",
+      "value": "未设置订阅"
+    },
+    {
+      "name": "group_subscription_label",
+      "value": "订阅地址："
+    },
+    {
+      "name": "group_never_updated",
+      "value": "从未更新"
+    },
+    {
+      "name": "group_updated_label",
+      "value": "上次更新："
+    },
+    {
+      "name": "group_members_label",
+      "value": "连接数："
+    },
+    {
+      "name": "btn_update_subscription",
+      "value": "更新订阅"
+    },
+    {
+      "name": "del_group_message",
+      "value": "这个分组里的连接也会一并删除，且无法恢复。"
+    },
+    {
+      "name": "msg_group_deleted",
+      "value": "已删除连接："
+    },
+    {
+      "name": "msg_group_saved",
+      "value": "分组已保存"
+    },
+    {
+      "name": "err_group_name_required",
+      "value": "请填写分组名称"
+    },
+    {
+      "name": "err_sub_address_required",
+      "value": "这个分组没有订阅地址"
+    },
+    {
       "name": "err_sub_fetch_failed",
       "value": "订阅拉取失败"
     },
@@ -431,6 +503,14 @@
     {
       "name": "msg_sub_updated",
       "value": "更新："
+    },
+    {
+      "name": "group_seeded_hint",
+      "value": "内置分组不可删除"
+    },
+    {
+      "name": "err_group_name_taken",
+      "value": "已经有同名分组"
     },
     {
       "name": "msg_group_imported",

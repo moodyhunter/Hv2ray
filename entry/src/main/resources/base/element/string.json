@@ -425,6 +425,78 @@
       "value": "The backup holds no configuration to restore"
     },
     {
+      "name": "groups_title",
+      "value": "Manage Groups"
+    },
+    {
+      "name": "menu_group_manage",
+      "value": "Manage groups"
+    },
+    {
+      "name": "btn_new_group",
+      "value": "New group"
+    },
+    {
+      "name": "menu_group_rename",
+      "value": "Rename group"
+    },
+    {
+      "name": "menu_group_delete",
+      "value": "Delete group"
+    },
+    {
+      "name": "field_group_name",
+      "value": "Group name"
+    },
+    {
+      "name": "field_subscription_address",
+      "value": "Subscription address"
+    },
+    {
+      "name": "group_no_subscription",
+      "value": "No subscription"
+    },
+    {
+      "name": "group_subscription_label",
+      "value": "Subscription: "
+    },
+    {
+      "name": "group_never_updated",
+      "value": "Never updated"
+    },
+    {
+      "name": "group_updated_label",
+      "value": "Last updated: "
+    },
+    {
+      "name": "group_members_label",
+      "value": "Connections: "
+    },
+    {
+      "name": "btn_update_subscription",
+      "value": "Update subscription"
+    },
+    {
+      "name": "del_group_message",
+      "value": "The connections in this group are deleted too and cannot be restored."
+    },
+    {
+      "name": "msg_group_deleted",
+      "value": "Removed connections: "
+    },
+    {
+      "name": "msg_group_saved",
+      "value": "Group saved"
+    },
+    {
+      "name": "err_group_name_required",
+      "value": "Enter a group name"
+    },
+    {
+      "name": "err_sub_address_required",
+      "value": "This group has no subscription address"
+    },
+    {
       "name": "err_sub_fetch_failed",
       "value": "Could not fetch the subscription"
     },
@@ -435,6 +507,14 @@
     {
       "name": "msg_sub_updated",
       "value": "Updated: "
+    },
+    {
+      "name": "group_seeded_hint",
+      "value": "Built-in groups cannot be deleted"
+    },
+    {
+      "name": "err_group_name_taken",
+      "value": "A group with that name already exists"
     },
     {
       "name": "msg_group_imported",
