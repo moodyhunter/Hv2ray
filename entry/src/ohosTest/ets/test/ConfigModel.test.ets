@@ -589,6 +589,28 @@ export default function configModelTest() {
             expect(text.includes('"address": ""')).assertTrue();
         });
 
+        it('carries_the_subscription_through_groups_json', TestType.FUNCTION, (): void => {
+            const first = seededModel();
+            const created = first.planCreateGroup('Air Port');
+            expect(created.id.length > 0).assertTrue();
+            expect(first.planSetGroupSubscription(created.id, '  https://example.test/sub?token=1  ').ok).assertTrue();
+
+            const text = first.renderGroupsRecord().content;
+            expect(text.includes('"address": "https://example.test/sub?token=1"')).assertTrue();
+
+            const second = new ConfigModel(makeIdSequence());
+            second.ingestRecords(text, undefined);
+            const restored = second.getGroup(created.id);
+            expect(restored !== undefined).assertTrue();
+            if (restored === undefined) {
+                return;
+            }
+            expect(restored.name).assertEqual('Air Port');
+            expect(restored.subscription.address).assertEqual('https://example.test/sub?token=1');
+            // 再渲染一次必须逐字一致：读—写这条路上不许有信息在中间被丢掉。
+            expect(second.renderGroupsRecord().content).assertEqual(text);
+        });
+
         it('normalizes_a_half_written_subscription_to_none', TestType.FUNCTION, (): void => {
             // groups.json 是人也能改的文件。只有 updatedAt、或 address 是空白，都当"没有订阅"——
             // 留着的话"是不是订阅组"就有第二个判据，正是 Qv2ray 里 isSubscription 与 address 各自漂的坑。
@@ -643,19 +665,15 @@ export default function configModelTest() {
         });
 
         it('stamps_the_subscription_time_only_for_a_subscription_group', TestType.FUNCTION, (): void => {
-            // 改订阅地址的接口还要后面一步才有，这里从 groups.json 读进一个带地址的组：
-            // 这条要钉的是"带地址的组，导入把时间打上去；普通组不打，也不返回时间戳"。
-            const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[]},'
-                + '{"id":"subscription","name":"Subscription","connections":[],"subscription":'
-                + '{"address":"https://example.test/sub"}}],"connections":[]}', undefined);
-
+            const model = seededModel();
+            // 普通组：导入不写时间，也不返回一个时间戳。
             const plainRun = model.planImport('default', [entryOf('n1', 'vmess', 'h1.example', 1)],
                 emptyContents(), FIXED_IMPORT_AT);
             expect(plainRun.ok).assertTrue();
             expect(plainRun.subscriptionUpdatedAt).assertEqual(0);
             expect(model.getGroup('default')?.subscription.updatedAt).assertEqual(0);
 
+            expect(model.planSetGroupSubscription('subscription', 'https://example.test/sub').ok).assertTrue();
             const subRun = model.planImport('subscription', [entryOf('n2', 'vmess', 'h2.example', 2)],
                 emptyContents(), FIXED_IMPORT_AT);
             expect(subRun.subscriptionUpdatedAt).assertEqual(FIXED_IMPORT_AT);
@@ -663,6 +681,101 @@ export default function configModelTest() {
             // 时间戳必须真的落到要写的那份正文里，否则界面下次读又是"从未更新"。
             const groupsText = writeWith(subRun.changes, GROUPS_FILE);
             expect(groupsText !== undefined && groupsText.includes(String(FIXED_IMPORT_AT))).assertTrue();
+        });
+
+        it('renames_a_group_without_touching_members_or_subscription', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const created = model.planCreateGroup('Old Name');
+            model.planSetGroupSubscription(created.id, 'https://example.test/sub');
+            model.planAddConnection(created.id, 'node-a', rootOf('vmess', 'a.example', 443));
+            const membersBefore = memberIds(model, created.id);
+
+            const plan = model.planRenameGroup(created.id, '  New Name  ');
+            expect(plan.ok).assertTrue();
+            // 只重写索引；名字以外的东西一样不动。
+            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+            expect(model.planRenameGroup(created.id, '   ').ok).assertFalse();
+            expect(model.planRenameGroup('no-such-group', 'x').ok).assertFalse();
+
+            const group = model.getGroup(created.id);
+            expect(group?.name).assertEqual('New Name');
+            expect(group?.subscription.address).assertEqual('https://example.test/sub');
+            expect(group?.subscription.updatedAt).assertEqual(0);
+            // 成员必须一个都没变。先取下来再比，而不是写死某个 id：
+            // 这一例里生成器先给组（c1），连接是第二个 id（c2），写死就是把 fixture 的顺序也钉住了。
+            expect(memberIds(model, created.id)).assertEqual(membersBefore);
+            expect(membersBefore).assertEqual('c2');
+        });
+
+        it('treats_an_empty_address_as_no_subscription_and_keeps_the_time_for_the_same_one', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            const created = model.planCreateGroup('Air');
+            model.planSetGroupSubscription(created.id, 'https://example.test/a');
+            model.planImport(created.id, [entryOf('n1', 'vmess', 'h1.example', 1)], emptyContents(), FIXED_IMPORT_AT);
+
+            // 同一个地址重复保存：时间不能被抹掉，否则"上次更新"会变成"从未更新"。
+            model.planSetGroupSubscription(created.id, '  https://example.test/a  ');
+            expect(model.getGroup(created.id)?.subscription.updatedAt).assertEqual(FIXED_IMPORT_AT);
+
+            // 换地址 = 另一份订阅，时间归零。
+            model.planSetGroupSubscription(created.id, 'https://example.test/b');
+            expect(model.getGroup(created.id)?.subscription.updatedAt).assertEqual(0);
+
+            // 空地址 = 取消订阅，连时间一起清掉：不留"没有地址但有上次时间"的中间态。
+            expect(model.planSetGroupSubscription(created.id, '   ').ok).assertTrue();
+            expect(model.getGroup(created.id)?.subscription.address).assertEqual('');
+            expect(model.getGroup(created.id)?.subscription.updatedAt).assertEqual(0);
+            expect(model.planSetGroupSubscription('no-such-group', 'x').ok).assertFalse();
+        });
+
+        it('removing_a_group_deletes_only_the_connections_it_last_owns', TestType.FUNCTION, (): void => {
+            const model = new ConfigModel(makeIdSequence());
+            // shared 被 default 和 doomed 同时引用；only-here 只在 doomed 里。
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":["shared"]},'
+                + '{"id":"doomed","name":"Doomed","connections":["shared","only-here"],"subscription":'
+                + '{"address":"https://example.test/sub","updatedAt":12}},'
+                + '{"id":"subscription","name":"Subscription","connections":[]}],'
+                + '"connections":[{"id":"shared","name":"s","metadata":{}},'
+                + '{"id":"only-here","name":"o","metadata":{}}]}', undefined);
+            expect(model.allConnections.size).assertEqual(2);
+
+            const plan = model.planRemoveGroup('doomed');
+            expect(plan.ok).assertTrue();
+            // 引用数是当场从 groups 里推的，不存计数器（Qv2ray 的 refCount 会漂）。
+            expect(plan.removedConnections.join(',')).assertEqual('only-here');
+            expect(plan.changes.deletes.join(',')).assertEqual(connectionConfigPath('only-here'));
+            expect(writePaths(plan.changes)).assertEqual(`${GROUPS_FILE}`);
+            expect(model.allConnections.size).assertEqual(1);
+            expect(model.getConnection('shared') !== undefined).assertTrue();
+            expect(memberIds(model, 'default')).assertEqual('shared');
+            expect(model.getGroup('doomed')).assertUndefined();
+        });
+
+        it('deletes_a_duplicated_member_only_once', TestType.FUNCTION, (): void => {
+            // 同一个组里重复列同一个 id 是坏数据（planRemove 那条用例见过这种形状），
+            // 但不能因此多算一条删除、或者对同一个文件 unlink 两次——计数和日志都会失真。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[]},'
+                + '{"id":"twice","name":"Twice","connections":["x","x"]}],'
+                + '"connections":[{"id":"x","name":"x","metadata":{}}]}', undefined);
+
+            const plan = model.planRemoveGroup('twice');
+            expect(plan.ok).assertTrue();
+            expect(plan.removedConnections.join(',')).assertEqual('x');
+            expect(plan.changes.deletes.join(',')).assertEqual(connectionConfigPath('x'));
+            expect(model.allConnections.size).assertEqual(0);
+        });
+
+        it('refuses_to_remove_the_seeded_or_unknown_group', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            expect(model.planRemoveGroup(DEFAULT_GROUP_ID).ok).assertFalse();
+            expect(model.planRemoveGroup(SUBSCRIPTION_GROUP_ID).ok).assertFalse();
+            expect(model.planRemoveGroup('no-such-group').ok).assertFalse();
+            expect(model.allGroups.size).assertEqual(2);
+            // 拒绝的时候不能留下半份改动：既不删内存也不给写计划。
+            const doomed = model.planRemoveGroup('no-such-group');
+            expect(doomed.changes.writes.length).assertEqual(0);
+            expect(doomed.changes.deletes.length).assertEqual(0);
         });
     });
 }

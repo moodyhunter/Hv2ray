@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，连接的增删改、
+ * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，组与连接的增删改、
  * 批量导入与订阅字段的全部判断，以及 groups.json / settings.json / connections/<id>.json 的解析与渲染。
  *
  * 这个文件不 import fs / application / BuildProfile，也不 import ConfigCommon 的读写函数：
@@ -91,6 +91,16 @@ export interface IImportPlan {
     changes: IConfigChanges;
     /** 本次写入的订阅时间（0 = 这个组不是订阅组，没有打时间戳）。 */
     subscriptionUpdatedAt: number;
+}
+
+/**
+ * 删组的结果。removedConnections 只含"这个组是它唯一引用"的连接——界面要按它说明删掉了多少条，
+ * 而 ConfigManager 只照 changes.deletes 落盘，不自己再推一遍。
+ */
+export interface IGroupRemovalPlan {
+    ok: boolean;
+    removedConnections: string[];
+    changes: IConfigChanges;
 }
 
 /** 连接与分组的 id 由它生成。界面给随机串，用例给确定序列，否则断言写不了新建连接的 id。 */
@@ -464,6 +474,98 @@ export class ConfigModel {
             created: true,
             changes: { writes: [this.renderGroupsRecord()], deletes: [] }
         };
+    }
+
+    /**
+     * 组改名。只动 groups.json 里的显示名，成员与订阅槽都不碰——它们和名字没有派生关系，
+     * 改名字不该让一个订阅组失掉地址或上次的更新时间。
+     * 同名不去重：planCreateGroup 复用同名组是"导入别开两个组"，这里是用户明确要换名。
+     */
+    public planRenameGroup(groupId: string, name: string): IOperationPlan {
+        const trimmed = name.trim();
+        const group = this.groups.get(groupId);
+        if (trimmed.length === 0 || group === undefined) {
+            Logger.Error(TAG, `cannot rename group ${groupId} to '${trimmed}'`);
+            return { ok: false, changes: noChanges() };
+        }
+        group.name = trimmed;
+        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+    }
+
+    /**
+     * 设订阅地址。空串表示取消订阅——把整个订阅槽清掉（连 updatedAt 一起），因为
+     * "有地址但没有上次时间"和"没有地址但有上次时间"都是没有意义的中间态。
+     * 地址只 trim，不做 URL 规范化：规范化会让存进去的和用户看到的不一样，而抓不抓得通
+     * 是抓取那一层用 reason 说明的事（docs/qv2ray-group-subscription.md 里 Qv2ray 也是原样存）。
+     */
+    public planSetGroupSubscription(groupId: string, address: string): IOperationPlan {
+        const group = this.groups.get(groupId);
+        if (group === undefined) {
+            Logger.Error(TAG, `cannot set a subscription on unknown group ${groupId}`);
+            return { ok: false, changes: noChanges() };
+        }
+        const trimmed = address.trim();
+        if (trimmed.length === 0) {
+            group.subscription = emptyGroupSubscription();
+        } else {
+            // 地址没变就别把上次的时间抹成"从没更新过"；换了地址就是另一份订阅，时间归零。
+            const sameAddress = group.subscription.address === trimmed;
+            const next: IGroupSubscription = {
+                address: trimmed,
+                updatedAt: sameAddress ? group.subscription.updatedAt : 0
+            };
+            group.subscription = next;
+        }
+        return { ok: true, changes: { writes: [this.renderGroupsRecord()], deletes: [] } };
+    }
+
+    /**
+     * 删组，并连带删掉它引用的连接（含 connections/<id>.json）。三条规则要写明白：
+     *   - 兜底组不给删：DEFAULT_GROUP_ID 删了 seedDefaultGroups 会补回来，而界面需要一个落点；
+     *     SUBSCRIPTION_GROUP_ID 同理。界面按同一批常量先把这个菜单项藏掉，这里再兜一层。
+     *   - 只删"这个组是它唯一引用"的连接。引用数当场从 groups 里推，不落计数器——
+     *     Qv2ray 存了 __qvConnectionRefCount，订阅更新时直接改列表不动它，于是计数会漂、
+     *     坏数据要等下次启动才被回收（docs/qv2ray-groups.md §6.2）。
+     *   - 正在跑的连接不算阻碍：连接与启动没有引用关系（VpnLauncher 按 id 起内核），
+     *       删掉正在用的连接是另一条既有行为，这里不新增判定。
+     */
+    public planRemoveGroup(groupId: string): IGroupRemovalPlan {
+        const group = this.groups.get(groupId);
+        if (group === undefined || groupId === DEFAULT_GROUP_ID || groupId === SUBSCRIPTION_GROUP_ID) {
+            Logger.Error(TAG, `refusing to remove group ${groupId}`);
+            return { ok: false, removedConnections: [], changes: noChanges() };
+        }
+
+        const removed: string[] = [];
+        const deletes: string[] = [];
+        for (const connId of group.connections) {
+            if (removed.indexOf(connId) >= 0) {
+                // 同一个组里重复列同一个 id 是坏数据（planRemove 也遇过），但不能因此多算一条删除、
+                // 或者对同一个文件 unlink 两次——那会让界面上的计数和日志都失真。
+                continue;
+            }
+            if (this.countGroupReferences(connId, groupId) > 0) {
+                // 还有别的组引用它：摘掉本组的引用就够了，正文要留着。
+                continue;
+            }
+            removed.push(connId);
+            deletes.push(connectionConfigPath(connId));
+            this.connections.delete(connId);
+        }
+
+        this.groups.delete(groupId);
+        return { ok: true, removedConnections: removed, changes: { writes: [this.renderGroupsRecord()], deletes: deletes } };
+    }
+
+    /** 除了 fromGroupId 以外还有几个组引用这条连接。0 表示删掉这个组它就成了孤儿。 */
+    private countGroupReferences(connId: string, fromGroupId: string): number {
+        let count = 0;
+        for (const group of this.groups.values()) {
+            if (group.id !== fromGroupId && group.connections.indexOf(connId) >= 0) {
+                count += 1;
+            }
+        }
+        return count;
     }
 
     /**

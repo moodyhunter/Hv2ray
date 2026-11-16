@@ -20,11 +20,16 @@ import fs from '@ohos.file.fs';
 import abilityDelegatorRegistry from '@ohos.app.ability.abilityDelegatorRegistry';
 import { readFullFile, writeTextFile } from '../../../main/ets/core/config/ConfigCommon';
 import { ConfigRoot, Outbound } from '../../../main/ets/core/config/Config';
-import { ConfigChangeListener, ConfigManager } from '../../../main/ets/core/config/ConfigManager';
-import { IGroup, IImportedConnection } from '../../../main/ets/core/config/ConfigRecords';
+import {
+    ConfigChangeListener,
+    ConfigManager,
+    IGroupCreateResult
+} from '../../../main/ets/core/config/ConfigManager';
+import { DEFAULT_GROUP_ID, IGroup, IImportedConnection, SUBSCRIPTION_GROUP_ID } from '../../../main/ets/core/config/ConfigRecords';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 import {
     BackupIssueCode,
+    CONNECTIONS_DIR,
     connectionConfigPath,
     GROUPS_FILE,
     hasIssueCode,
@@ -170,12 +175,14 @@ export default function configManagerTest() {
                 // EntryAbility.onCreate 里紧跟着那一步 saveConfigurations 的职责（两条时序别混）。
                 expect(fileExists(GROUPS_FILE)).assertFalse();
                 expect(Array.from(ConfigManager.allGroups.keys()).join(','))
-                    .assertEqual('default,subscription');
+                    .assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
 
                 expect(await ConfigManager.saveConfigurations()).assertTrue();
                 expect(fileExists(GROUPS_FILE)).assertTrue();
                 const groupsText = await readConfigText(GROUPS_FILE);
-                expect(groupsText.includes('"default"')).assertTrue();
+                expect(groupsText.includes(`"${DEFAULT_GROUP_ID}"`)).assertTrue();
+                // 每个组都带一个 address 为空串的订阅槽：groups.json 因此始终自描述。
+                expect(groupsText.includes('"subscription": {')).assertTrue();
                 done();
             });
 
@@ -183,9 +190,9 @@ export default function configManagerTest() {
 
         it('writes_the_connection_body_before_the_index', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
-                await ConfigManager.addConnectionToGroup(NODE_NAME, 'default',
+                await ConfigManager.addConnectionToGroup(NODE_NAME, DEFAULT_GROUP_ID,
                     connectionRoot('a.example'));
-                const connId = memberIds('default').split(',')[0];
+                const connId = memberIds(DEFAULT_GROUP_ID).split(',')[0];
                 expect(connId.length > 0).assertTrue();
 
                 // 索引写成功的时候它指向的正文必须已经在磁盘上（写计划里正文排在前面）。
@@ -193,7 +200,7 @@ export default function configManagerTest() {
                 const groupsText = await readConfigText(GROUPS_FILE);
                 expect(groupsText.includes(`"${connId}"`)).assertTrue();
                 // 归属只有一处判据：从连接能找回它所在的组。
-                expect(ConfigManager.getGroupOfConnection(connId)?.id).assertEqual('default');
+                expect(ConfigManager.getGroupOfConnection(connId)?.id).assertEqual(DEFAULT_GROUP_ID);
 
                 // 备份侧按同一批路径词汇读：任何一条 issue 都是"两处不同源"的证据。
                 const collected = await readConfigSnapshot(configDir);
@@ -205,9 +212,9 @@ export default function configManagerTest() {
 
         it('a_failed_delete_does_not_turn_the_result_false', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
-                await ConfigManager.addConnectionToGroup(NODE_NAME, 'default',
+                await ConfigManager.addConnectionToGroup(NODE_NAME, DEFAULT_GROUP_ID,
                     connectionRoot('b.example'));
-                const connId = memberIds('default').split(',')[0];
+                const connId = memberIds(DEFAULT_GROUP_ID).split(',')[0];
                 // 先把正文手工删掉，让 applyChanges 里那次 unlink 失败：
                 // 按 AGENTS.md 第 8 节，删除失败连返回的布尔都不影响，
                 // 于是这次改动照样"成功"，而 groups.json 已经不再引用它。
@@ -219,7 +226,7 @@ export default function configManagerTest() {
                 expect(fileExists(connectionConfigPath(connId))).assertFalse();
 
                 expect(await ConfigManager.removeConnection(connId)).assertTrue();
-                expect(memberIds('default')).assertEqual('');
+                expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('');
                 expect((await readConfigText(GROUPS_FILE)).includes(`"${connId}"`)).assertFalse();
                 expect(ConfigManager.getConnection(connId)).assertUndefined();
                 done();
@@ -229,14 +236,39 @@ export default function configManagerTest() {
             async (done: Function): Promise<void> => {
                 await pointAtAnUnwritableDir();
 
-                const createdId: string = await ConfigManager.createGroup(GROUP_A);
+                const created: IGroupCreateResult = await ConfigManager.createGroup(GROUP_A);
                 // 布尔只表示"落盘成功吗"，不表示"内存改没改"——这两件事在这里就是分开的。
-                expect(createdId.length > 0).assertTrue();
-                expect(groupById(createdId) !== undefined).assertTrue();
+                expect(created.id.length > 0).assertTrue();
+                expect(created.persisted).assertFalse();
+                expect(groupById(created.id) !== undefined).assertTrue();
                 expect(existsAt(scratchDir + '/blocked/config/' + GROUPS_FILE)).assertFalse();
 
                 await resetConfigDir();
-                expect(groupById(createdId)).assertUndefined();
+                expect(groupById(created.id)).assertUndefined();
+                done();
+            });
+
+        it('removes_only_the_files_that_have_no_other_reference', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                const groupB = await ConfigManager.createGroup(GROUP_B);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('c.example'));
+                const connId = memberIds(groupA.id).split(',')[0];
+                expect(fileExists(connectionConfigPath(connId))).assertTrue();
+
+                // 移过去之后 GROUP_A 就不再是它的最后一个引用。
+                expect(await ConfigManager.moveConnection(connId, groupB.id)).assertTrue();
+                const removedFirst = await ConfigManager.removeGroup(groupA.id);
+                expect(removedFirst.ok).assertTrue();
+                expect(removedFirst.removedConnections.length).assertEqual(0);
+                expect(fileExists(connectionConfigPath(connId))).assertTrue();
+
+                const removedSecond = await ConfigManager.removeGroup(groupB.id);
+                expect(removedSecond.removedConnections.join(',')).assertEqual(connId);
+                expect(fileExists(connectionConfigPath(connId))).assertFalse();
+                // 索引里的这条也一起没了：删组不是只删文件。
+                expect(memberIds(groupB.id)).assertEqual('');
+                expect(ConfigManager.getConnection(connId)).assertUndefined();
                 done();
             });
 
@@ -244,7 +276,7 @@ export default function configManagerTest() {
 
         it('notifies_on_reload_and_on_mutations_but_never_on_a_bare_load', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
-                // 界面（Home / 详情页）的派生视图只靠 notifyChanged 重建：
+                // 界面（Home / 分组页 / 详情页）的派生视图只靠 notifyChanged 重建：
                 // @Trace 的 Map 不会把组与连接的增删传到界面。这条时序没人兜着的话，
                 // 还原备份后左列表会停在旧数据上。
                 let notified = 0;
@@ -267,6 +299,52 @@ export default function configManagerTest() {
                 done();
             });
 
+        it('imports_once_and_keeps_the_connection_ids_stable', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                expect(await ConfigManager.setGroupSubscription(groupA.id, 'https://example.test/sub'))
+                    .assertTrue();
+
+                const entries: IImportedConnection[] = [
+                    { name: 'cm-it-x', content: connectionRoot('x.example') },
+                    { name: 'cm-it-y', content: connectionRoot('y.example') }
+                ];
+                const first = await ConfigManager.importConnections(entries, groupA.id);
+                expect(first.created).assertEqual(2);
+                expect(first.updated).assertEqual(0);
+                expect(first.skipped).assertEqual(0);
+
+                const ids = memberIds(groupA.id).split(',');
+                for (const id of ids) {
+                    expect(fileExists(connectionConfigPath(id))).assertTrue();
+                }
+
+                // 第二次覆盖写：同一身份（端点 + uuid）命中的是原来那条，不新开。
+                // 这里刻意连名字一起换：订阅源改名是常态，落盘侧要看到的是"还是那两个 id、
+                // connections/ 里没有多出第三份正文"。正文按序 await 落盘，
+                // 所以不用 reload 就能验磁盘结果（§8 那条竞态）。
+                const renamed: IImportedConnection[] = [
+                    { name: 'cm-it-x-renamed', content: connectionRoot('x.example') },
+                    { name: 'cm-it-y-renamed', content: connectionRoot('y.example') }
+                ];
+                const second = await ConfigManager.importConnections(renamed, groupA.id);
+                expect(second.created).assertEqual(0);
+                expect(second.updated).assertEqual(2);
+                expect(memberIds(groupA.id)).assertEqual(ids.join(','));
+                expect((await fs.listFile(configDir + '/' + CONNECTIONS_DIR)).length).assertEqual(2);
+                expect(fileExists(connectionConfigPath(ids[0]))).assertTrue();
+                expect(ConfigManager.getConnection(ids[0])?.name).assertEqual('cm-it-x-renamed');
+
+                // 时间戳归 ConfigManager 取（model 不碰时钟）：它必须真的落到 groups.json 里。
+                const stamped = groupById(groupA.id);
+                expect(stamped !== undefined).assertTrue();
+                if (stamped !== undefined) {
+                    expect(stamped.subscription.updatedAt > 0).assertTrue();
+                    expect((await readConfigText(GROUPS_FILE)).includes('"updatedAt": ')).assertTrue();
+                }
+                done();
+            });
+
         // -------------------------------------------------------- 族属缓存：只在进程内，不落盘
 
         it('labels_the_family_from_the_body_it_just_wrote', TestType.FUNCTION,
@@ -274,9 +352,9 @@ export default function configManagerTest() {
                 // 三条写入路径都把正文顺手算进缓存，不删条目——正文就在手上，删了就等于下一次白读一遍盘。
                 // 所以这一段一次 ensureFamilies 都不需要，界面按配置变更刷新完就能直接取值。
                 const groupA = await ConfigManager.createGroup(GROUP_A);
-                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
-                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('2001:db8::1'));
-                const ids = memberIds(groupA).split(',');
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('1.2.3.4'));
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('2001:db8::1'));
+                const ids = memberIds(groupA.id).split(',');
                 expect(ids.length).assertEqual(2);
                 expect(ConfigManager.familyOf(ids[0])).assertEqual('IPv4');
                 expect(ConfigManager.familyOf(ids[1])).assertEqual('IPv6');
@@ -288,9 +366,9 @@ export default function configManagerTest() {
 
                 // 批量导入是逐条按写计划里的正文算的（id 从路径反推，不去猜哪条 entry 落到哪个 id）。
                 const entries: IImportedConnection[] = [{ name: 'cm-it-imported', content: connectionRoot('9.9.9.9') }];
-                const summary = await ConfigManager.importConnections(entries, groupA);
+                const summary = await ConfigManager.importConnections(entries, groupA.id);
                 expect(summary.created).assertEqual(1);
-                const imported = memberIds(groupA).split(',')[2];
+                const imported = memberIds(groupA.id).split(',')[2];
                 expect(ConfigManager.familyOf(imported)).assertEqual('IPv4');
                 done();
             });
@@ -300,9 +378,9 @@ export default function configManagerTest() {
                 // 冷缓存靠 reloadConfigurations 造成：磁盘重新成为准，缓存整片清空。
                 // 这里刻意不靠"新写的连接"来测回填，否则分不清是写入路径填的还是读盘填的。
                 const groupA = await ConfigManager.createGroup(GROUP_A);
-                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
-                await ConfigManager.addConnectionToGroup('cm-it-domain', groupA, connectionRoot('solo.example'));
-                const ids = memberIds(groupA).split(',');
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('1.2.3.4'));
+                await ConfigManager.addConnectionToGroup('cm-it-domain', groupA.id, connectionRoot('solo.example'));
+                const ids = memberIds(groupA.id).split(',');
                 await ConfigManager.reloadConfigurations();
                 // 清空的可观测面就是这一句：原本标得出族属的那条现在没有值了。
                 // （列表上看到的仍然是旧标记，因为行实例上那份还没被丢掉——那是界面自己的事，
@@ -338,8 +416,8 @@ export default function configManagerTest() {
                 // （第 8 节：写失败只记日志，所以索引完全可能指向一个没有的文件）。这种条目也缓存空串，
                 // 否则它每次配置变更都要重读一遍——而重读出来的还是"读不出"。
                 const groupA = await ConfigManager.createGroup(GROUP_A);
-                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
-                const connId = memberIds(groupA).split(',')[0];
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('1.2.3.4'));
+                const connId = memberIds(groupA.id).split(',')[0];
                 expect(ConfigManager.familyOf(connId)).assertEqual('IPv4');
 
                 try {
@@ -371,16 +449,18 @@ export default function configManagerTest() {
                 // 换了 address 时身份那一级必然不中（address 就是身份键的一段），命中走的是名字这一级：
                 // 两条都算"复用同一条连接、正文换了"，缓存要处理的是后者这件事本身。
                 const groupA = await ConfigManager.createGroup(GROUP_A);
-                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
-                const connId = memberIds(groupA).split(',')[0];
+                expect(await ConfigManager.setGroupSubscription(groupA.id, 'https://example.test/sub'))
+                    .assertTrue();
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('1.2.3.4'));
+                const connId = memberIds(groupA.id).split(',')[0];
                 expect(ConfigManager.familyOf(connId)).assertEqual('IPv4');
 
                 const entries: IImportedConnection[] = [{ name: NODE_NAME, content: connectionRoot('2001:db8::1') }];
-                const summary = await ConfigManager.importConnections(entries, groupA);
+                const summary = await ConfigManager.importConnections(entries, groupA.id);
                 expect(summary.updated).assertEqual(1);
                 expect(summary.created).assertEqual(0);
                 // 还是那一个 id（没新开一条），值就是新正文的那一族，一次 ensureFamilies 都不需要。
-                expect(memberIds(groupA)).assertEqual(connId);
+                expect(memberIds(groupA.id)).assertEqual(connId);
                 expect(ConfigManager.familyOf(connId)).assertEqual('IPv6');
                 done();
             });
@@ -388,11 +468,56 @@ export default function configManagerTest() {
         it('drops_the_family_entry_with_the_connection_body', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
                 // 正文没了，条目也必须没：留着会把一条已经不存在的连接标在界面上。
-                await ConfigManager.addConnectionToGroup(NODE_NAME, 'default', connectionRoot('1.2.3.4'));
-                const dropped = memberIds('default').split(',')[0];
+                await ConfigManager.addConnectionToGroup(NODE_NAME, DEFAULT_GROUP_ID, connectionRoot('1.2.3.4'));
+                const dropped = memberIds(DEFAULT_GROUP_ID).split(',')[0];
                 expect(ConfigManager.familyOf(dropped)).assertEqual('IPv4');
                 expect(await ConfigManager.removeConnection(dropped)).assertTrue();
                 expect(ConfigManager.familyOf(dropped)).assertEqual('');
+
+                // 删组只清"这个组是它最后一个引用"的那几条。被别的组还引用的连接正文还在盘上，
+                // 缓存留着既正确也省一次读盘——形状与 removes_only_the_files_that_have_no_other_reference 一致。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                const groupB = await ConfigManager.createGroup(GROUP_B);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('5.6.7.8'));
+                await ConfigManager.addConnectionToGroup('cm-it-own', groupA.id, connectionRoot('9.9.9.9'));
+                const moved = memberIds(groupA.id).split(',')[0];
+                const onlyHere = memberIds(groupA.id).split(',')[1];
+                expect(await ConfigManager.moveConnection(moved, groupB.id)).assertTrue();
+
+                const removed = await ConfigManager.removeGroup(groupA.id);
+                expect(removed.removedConnections.join(',')).assertEqual(onlyHere);
+                expect(ConfigManager.familyOf(onlyHere)).assertEqual('');
+                expect(ConfigManager.familyOf(moved)).assertEqual('IPv4');
+                done();
+            });
+
+        // -------------------------------------------------------- 改名与改正文的落盘
+
+        it('writes_a_rename_and_a_content_update_back_to_the_same_files', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA.id, connectionRoot('f.example'));
+                const connId = memberIds(groupA.id).split(',')[0];
+
+                expect(await ConfigManager.renameConnection(connId, 'cm-it-node-renamed')).assertTrue();
+                expect(await ConfigManager.renameGroup(groupA.id, 'cm-it-a-renamed')).assertTrue();
+                const groupsText = await readConfigText(GROUPS_FILE);
+                expect(groupsText.includes('"cm-it-node-renamed"')).assertTrue();
+                expect(groupsText.includes('"cm-it-a-renamed"')).assertTrue();
+                expect(groupsText.includes(`"id": "${connId}"`)).assertTrue();
+                expect(ConfigManager.getConnection(connId)?.name).assertEqual('cm-it-node-renamed');
+
+                // 改正文只重写那一个文件：id 与索引都不该动（订阅更新靠的就是这条不变量）。
+                const before = await readConfigText(GROUPS_FILE);
+                expect(await ConfigManager.updateConnectionContent(connId, connectionRoot('g.example')))
+                    .assertTrue();
+                expect(await readConfigText(GROUPS_FILE)).assertEqual(before);
+                const loaded = await ConfigManager.loadConnectionFromFile(connId);
+                expect(loaded !== undefined).assertTrue();
+                if (loaded !== undefined) {
+                    const settings = (loaded.outbounds as Outbound[])[0].settings as Record<string, Object>;
+                    expect(settings['address']).assertEqual('g.example');
+                }
                 done();
             });
 
@@ -443,9 +568,9 @@ export default function configManagerTest() {
 
         it('reads_a_connection_file_back_and_refuses_a_broken_one', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
-                await ConfigManager.addConnectionToGroup(NODE_NAME, 'default',
+                await ConfigManager.addConnectionToGroup(NODE_NAME, DEFAULT_GROUP_ID,
                     connectionRoot('d.example'));
-                const connId = memberIds('default').split(',')[0];
+                const connId = memberIds(DEFAULT_GROUP_ID).split(',')[0];
 
                 // 这一条走的是 parseRecordText 的非 ISerializable 分支：正文是内核配置，
                 // 原样摊平存盘，不套任何 ISerializable 形状。

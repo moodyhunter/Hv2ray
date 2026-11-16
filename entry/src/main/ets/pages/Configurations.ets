@@ -106,12 +106,12 @@ export struct Configurations {
         }
         byGroup.forEach((entries: IImportedConnection[], groupName: string): void => {
             void (async (): Promise<void> => {
-                const groupId = await ConfigManager.createGroup(groupName);
-                if (groupId.length === 0) {
+                const created = await ConfigManager.createGroup(groupName);
+                if (created.id.length === 0) {
                     this.messages.push(`建组失败：${groupName}`);
                     return;
                 }
-                const summary = await ConfigManager.importConnections(entries, groupId);
+                const summary = await ConfigManager.importConnections(entries, created.id);
                 this.messages.push(`分组 ${groupName}：新增 ${summary.created}，更新 ${summary.updated}`);
             })();
         });

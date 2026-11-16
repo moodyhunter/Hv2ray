@@ -12,7 +12,7 @@ import {
 } from "../backup/BackupModel";
 import { ConfigRoot } from "./Config";
 import { readFullFile, writeTextFile } from "./ConfigCommon";
-import { ConfigModel, endpointFamilyOf, IConfigChanges, parseRecordText } from "./ConfigModel";
+import { ConfigModel, endpointFamilyOf, IConfigChanges, IGroupRemovalPlan, parseRecordText } from "./ConfigModel";
 import {
     DEFAULT_GROUP_ID,
     IGroup,
@@ -29,6 +29,21 @@ const CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config';
 // 这几个类型和两个兜底组 id 现在定义在纯的 ConfigRecords.ts（决策层与界面都要用，
 // 决策层不能 import 这个带 fs 的文件）。从这儿转出去：调用方的 import 语句不用改。
 export { IImportedConnection, IImportSummary, DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID } from "./ConfigRecords";
+
+/** 删组的结果。界面要用 removedConnections 说明"顺带删掉了几条连接"，所以不止给一个布尔。 */
+export interface IGroupRemovalResult {
+    /** false = 组不存在，或是 default/subscription 这类兜底组（删了会被补回来）。 */
+    ok: boolean;
+    removedConnections: string[];
+    /** 落盘是否成功。与其余改动一致：内存已经改了，失败只记日志。 */
+    persisted: boolean;
+}
+
+/** 建组的结果。id 为空串 = 名字不合法；复用同名组时 persisted 恒为 true（那次没有写盘）。 */
+export interface IGroupCreateResult {
+    id: string;
+    persisted: boolean;
+}
 
 /**
  * Notified whenever the in-memory group/connection set changes, so UI that keeps a
@@ -169,18 +184,63 @@ export class ConfigManagerImpl {
 
     /**
      * 建组。同名复用已有的组时不写盘也不通知——那一次调用没有改动任何东西。
+     * 返回值把"落盘是否成功"一起带出来：原先这里把 applyChanges 的结果丢掉，界面就只能假定一定存上了；
+     * 而新建一个不带订阅地址的组是没有任何其它调用能暴露这次写失败的。
      */
-    public async createGroup(name: string): Promise<string> {
+    public async createGroup(name: string): Promise<IGroupCreateResult> {
         const plan = this.model.planCreateGroup(name);
         if (plan.id.length === 0) {
-            return '';
+            return { id: '', persisted: false };
         }
         if (!plan.created) {
-            return plan.id;
+            return { id: plan.id, persisted: true };
         }
-        await this.applyChanges(plan.changes);
+        const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
-        return plan.id;
+        return { id: plan.id, persisted: persisted };
+    }
+
+    /** 组改名。只动 groups.json 里的显示名，成员与订阅槽不变。 */
+    public async renameGroup(groupId: string, name: string): Promise<boolean> {
+        const plan = this.model.planRenameGroup(groupId, name);
+        if (!plan.ok) {
+            return false;
+        }
+        const persisted = await this.applyChanges(plan.changes);
+        this.notifyChanged();
+        return persisted;
+    }
+
+    /**
+     * 设组的订阅地址；空串 = 取消订阅。这里只存地址，不抓取——抓取在 core/subscription/，
+     * 它失败的时候不该把一个已经存在的订阅改掉。
+     */
+    public async setGroupSubscription(groupId: string, address: string): Promise<boolean> {
+        const plan = this.model.planSetGroupSubscription(groupId, address);
+        if (!plan.ok) {
+            return false;
+        }
+        const persisted = await this.applyChanges(plan.changes);
+        this.notifyChanged();
+        return persisted;
+    }
+
+    /**
+     * 删组，并连带删掉只有这个组在引用的连接（含 connections/<id>.json）。
+     * 返回值把删掉的连接 id 交回界面：它要说明"顺带删了几条"，这不是界面能自己算的
+     * （"是不是最后一个引用"归 model 判）。
+     */
+    public async removeGroup(groupId: string): Promise<IGroupRemovalResult> {
+        const plan: IGroupRemovalPlan = this.model.planRemoveGroup(groupId);
+        if (!plan.ok) {
+            return { ok: false, removedConnections: [], persisted: false };
+        }
+        // 只清"这个组是它最后一个引用"的那几条：别的组还在引用它，正文还在磁盘上，
+        // 缓存留着既正确也省一次读盘。
+        this.dropFamilies(plan.removedConnections);
+        const persisted = await this.applyChanges(plan.changes);
+        this.notifyChanged();
+        return { ok: true, removedConnections: plan.removedConnections, persisted: persisted };
     }
 
     /**
