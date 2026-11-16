@@ -20,7 +20,7 @@ import {
 
 interface ILegacyVMessLink {
     v?: number | string;
-    ps: string; // 节点名
+    ps?: string; // 节点名；现实里的链接有相当一部分不带它，缺了就按 nameOrFallback 造名字
     add: string; // 服务器地址
     port: string | number;
     id: string; // uuid
@@ -121,7 +121,7 @@ export class VMessShareLinkImporter implements IShareLinkImporter {
         };
         const built = buildStream(intent);
         const outbound = buildOutbound('vmess', settings, built.stream);
-        const name = nameOrFallback(item.ps, 'vmess', endpoint.address, endpoint.port);
+        const name = nameOrFallback(item.ps ?? '', 'vmess', endpoint.address, endpoint.port);
         return acceptLink({ name: name, outbound: outbound }, built.notes, '');
     }
 

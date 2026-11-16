@@ -476,6 +476,19 @@ export default function shareLinkTest() {
             // 能解出 JSON 但缺 add/port/id：半截的节点不如明确拒绝
             expect(decode('vmess://eyJ2IjoyfQ==').ok).assertFalse();
         });
+
+        it('keeps_a_link_that_carries_no_node_name', TestType.FUNCTION, (): void => {
+            // 现实里的旧格式链接有相当一部分不写 ps：缺这个键既不该抛，也不该整条拒绝。
+            // 名字按 nameOrFallback 造（对照上面带 ps 的那几条）。
+            const result = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601', aid: 0
+            }));
+            expect(result.ok).assertTrue();
+            expect(result.connections.length).assertEqual(1);
+            expect(result.connections[0].name.startsWith('vmess/h.example:443-')).assertTrue();
+            // 缺 ps 不是 note 的内容：那是"某个取值没有落点"，缺一个可选键没什么要说明的
+            expect(result.notes.length).assertEqual(0);
+        });
     });
 
     describe('shareLinkVmessUrlTest', () => {
