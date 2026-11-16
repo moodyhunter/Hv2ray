@@ -15,10 +15,16 @@ import { BUNDLE_NAME } from 'BuildProfile';
 import { ConfigManager } from '../config/ConfigManager';
 import { VCoreManager } from '../../vpn/VCoreManager';
 import Logger from '../../utils/Logging';
-import { assemble, ILaunchPayload, LaunchFailure, LaunchMode } from './LaunchModel';
+import {
+    assemble,
+    ILaunchPayload,
+    LAUNCH_PAYLOAD_PARAM,
+    LaunchFailure,
+    LaunchMode,
+    VPN_ABILITY_NAME
+} from './LaunchModel';
 
 const TAG = 'vpnlaunch/VpnLauncher';
-const VPN_ABILITY_NAME = 'VpnAbility';
 /**
  * 内核已在跑时先停再起，中间要留时间：VpnAbility.onDestroy 里停内核、销毁 TUN 是异步的，
  * 紧接着起会让新的会话拿不到接口。这条时序以前写在 HomeDetail 的按钮回调里。
@@ -84,12 +90,13 @@ export namespace VpnLauncher {
     }
 
     async function startExtension(payload: ILaunchPayload): Promise<void> {
+        // 键名走 LAUNCH_PAYLOAD_PARAM，读它的是 VpnAbility.parseStartParams。
+        const parameters: Record<string, Object> = {};
+        parameters[LAUNCH_PAYLOAD_PARAM] = JSON.stringify(payload);
         const want: Want = {
             bundleName: BUNDLE_NAME,
             abilityName: VPN_ABILITY_NAME,
-            parameters: {
-                'params': JSON.stringify(payload),
-            }
+            parameters: parameters
         };
         try {
             await vpnExtension.startVpnExtensionAbility(want);

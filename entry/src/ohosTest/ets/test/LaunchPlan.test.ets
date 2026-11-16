@@ -8,8 +8,9 @@
  * 副作用（读连接文件、清日志、调 vpnExtension）在 VpnLauncher.ets，只能在真机验；
  * LaunchFailure.NoConnectionSelected 也由它决定，所以这里只覆盖 ConfigUnreadable。
  *
- * 断言集中在两条最容易悄悄坏掉的东西上：与 ConfigTags 的同源关系（改一处没改另一处
- * 就是静默的路由错误），和"模式决定出站顺序、规则顺序决定优先级"。
+ * 断言集中在最容易悄悄坏掉的东西上：与 ConfigTags 的同源关系（改一处没改另一处
+ * 就是静默的路由错误）、"模式决定出站顺序、规则顺序决定优先级"，以及启动载荷在
+ * 写侧与读侧的同源（'params' 那个键、空配置必须在起内核之前挡住）。
  */
 
 import { describe, expect, it, TestType } from '@ohos/hypium';
@@ -29,10 +30,13 @@ import {
     assemble,
     ILaunchPayload,
     ILaunchPlan,
+    LAUNCH_PAYLOAD_PARAM,
     LaunchFailure,
     LaunchMode,
+    parseLaunchPayload,
     rejectLaunch,
     TUN_FD_PLACEHOLDER,
+    VPN_ABILITY_NAME,
 } from '../../../main/ets/core/vpnlaunch/LaunchModel';
 
 // ---------------------------------------------------------------- 测试输入
@@ -224,6 +228,47 @@ export default function launchPlanTest() {
                 .assertUndefined();
             expect(parseCidr('100.64.0.0//10'))
                 .assertUndefined();
+        });
+    });
+
+    /**
+     * 载荷的双边契约：写它的是 VpnLauncher，读它的是 VpnAbility。
+     * 'params' 这个键以前两边各写一遍字面量，与占位符是同一类问题，所以这里同样钉一次。
+     */
+    describe('launchPayloadContractTest', () => {
+        it('keeps_the_want_key_and_ability_name_both_sides_use', TestType.FUNCTION, (): void => {
+            expect(LAUNCH_PAYLOAD_PARAM).assertEqual('params');
+            // 对端还有 module.json5 的 extensionAbilities[].name：这个串错了，起 VPN 直接失败。
+            expect(VPN_ABILITY_NAME).assertEqual('VpnAbility');
+        });
+
+        it('refuses_a_payload_without_a_usable_configuration', TestType.FUNCTION, (): void => {
+            // 系统按 wantAgent 重新拉起 VpnAbility 时 want 里没有参数；空配置交给内核只会回
+            // 一句 infra/conf/v5cfg: unable to load json > EOF，读侧必须在起内核之前挡住。
+            expect(parseLaunchPayload(undefined)).assertUndefined();
+            expect(parseLaunchPayload('')).assertUndefined();
+            expect(parseLaunchPayload('not json')).assertUndefined();
+            // 这些正文都解得出 JSON，但没有可用的 config：在 null/数字上取属性会抛，
+            // 而这个函数是 VpnAbility 在系统 onCreate 里调的——它不能抛出去。
+            expect(parseLaunchPayload('[]')).assertUndefined();
+            expect(parseLaunchPayload('null')).assertUndefined();
+            expect(parseLaunchPayload('5')).assertUndefined();
+            expect(parseLaunchPayload('"a string"')).assertUndefined();
+            expect(parseLaunchPayload('{ "statsPort": 18888 }')).assertUndefined();
+            expect(parseLaunchPayload('{ "config": "" }')).assertUndefined();
+        });
+
+        it('reads_back_the_payload_the_launcher_hands_over', TestType.FUNCTION, (): void => {
+            const plan = assemble(connectionRoot(), emptyWg(), LaunchMode.FullVpn);
+            const written = plan.payload as ILaunchPayload;
+            const read = parseLaunchPayload(JSON.stringify(written));
+            expect(read !== undefined).assertTrue();
+            if (read !== undefined) {
+                expect(read.config).assertEqual(written.config);
+                expect(read.statsPort).assertEqual(STATS_PORT_VALUE);
+                expect(read.directTag).assertEqual(DIRECT_OUTBOUND_TAG);
+                expect(read.proxyTag).assertEqual(PROXY_OUTBOUND_TAG);
+            }
         });
     });
 }

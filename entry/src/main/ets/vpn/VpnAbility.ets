@@ -7,7 +7,12 @@ import { KernelEventType, Stat } from '../utils/Common';
 import { CommonEventUtils } from '../utils/CommonEventUtils';
 import { BUNDLE_NAME } from 'BuildProfile';
 import { VCoreManager } from './VCoreManager';
-import { TUN_FD_PLACEHOLDER } from '../core/vpnlaunch/LaunchModel';
+import {
+    LAUNCH_PAYLOAD_PARAM,
+    parseLaunchPayload,
+    TUN_FD_PLACEHOLDER,
+    VPN_ABILITY_NAME
+} from '../core/vpnlaunch/LaunchModel';
 
 const TAG = "Hv2ray-VpnAbility";
 const TUN_IP = "198.18.0.1";
@@ -22,23 +27,18 @@ export class VpnAbility extends VpnExtensionAbility {
      * 它只会回一句看不懂的 "infra/conf/v5cfg: unable to load json > EOF"。
      */
     private parseStartParams(want: Want): VCoreManager.StartVCoreParams | undefined {
-        const raw = (want.parameters?.['params'] ?? '') as string;
-        if (raw.length === 0) {
+        const raw = want.parameters?.[LAUNCH_PAYLOAD_PARAM] as string | undefined;
+        if (raw === undefined || raw.length === 0) {
             Logger.Error(TAG, `VpnAbility started without start parameters`);
             return undefined;
         }
-
-        try {
-            const params: VCoreManager.StartVCoreParams = JSON.parse(raw);
-            if (!params.config || params.config.length === 0) {
-                Logger.Error(TAG, `VpnAbility started with an empty configuration`);
-                return undefined;
-            }
-            return params;
-        } catch (e) {
-            Logger.Error(TAG, `failed to parse start parameters: ${e.message}`);
+        // 解正文与"config 为空就不算有配置"的判定在 LaunchModel 里，写侧与读侧同一份。
+        const params = parseLaunchPayload(raw);
+        if (params === undefined) {
+            Logger.Error(TAG, `VpnAbility started with an unusable configuration`);
             return undefined;
         }
+        return params;
     }
 
     private async doCreateVpn(want: Want): Promise<void> {
@@ -99,7 +99,7 @@ export class VpnAbility extends VpnExtensionAbility {
         VCoreManager.StopVCore();
         const want: Want = {
             bundleName: BUNDLE_NAME,
-            abilityName: 'VpnAbility',
+            abilityName: VPN_ABILITY_NAME,
         };
         await this.vpnConnection.destroy()
             .catch(() => {

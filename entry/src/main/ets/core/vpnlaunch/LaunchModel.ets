@@ -30,6 +30,19 @@ export enum LaunchMode {
 export const TUN_FD_PLACEHOLDER = '<<FDXXX>>';
 
 /**
+ * 启动载荷在 want.parameters 里的键：写它的是 VpnLauncher.startExtension，读它的是
+ * VpnAbility.parseStartParams。与占位符同一个规矩——两边各写一遍字面量，改一处就是
+ * "系统按 wantAgent 重新拉起时什么参数都读不到"，而那只能真机发现。
+ */
+export const LAUNCH_PAYLOAD_PARAM = 'params';
+
+/**
+ * VPN 扩展能力的名字：module.json5 的 extensionAbilities、wantAgent 的 wants、
+ * 起停两边的 abilityName 必须指向同一个它，所以这里留一份。
+ */
+export const VPN_ABILITY_NAME = 'VpnAbility';
+
+/**
  * want.parameters['params'] 解出来的载荷。字段名与顺序就是 native.startVCore 的四个参数
  * （types/libnative/Index.d.ts、src/entry.cpp、vpn/VCoreManager.ets 三处同步），
  * 所以这里定义一次，VCoreManager.StartVCoreParams 用它做别名。
@@ -62,6 +75,38 @@ export interface ILaunchPlan {
 /** 没有可用载荷时的结果，措辞与 sharelink 的 rejectLink 一致。 */
 export function rejectLaunch(failure: LaunchFailure): ILaunchPlan {
     return { failure: failure, notes: [] };
+}
+
+/**
+ * 把 want 里那份 JSON 正文解回载荷：写方是 VpnLauncher，读方是 VpnAbility。
+ * 空串、解不开、顶层不是对象、config 为空都算"没有可用配置"——把它交给内核只会回一句
+ * infra/conf/v5cfg: unable to load json > EOF，所以读侧必须在起内核之前挡住。
+ * 这里任何输入都不许抛：调用它的是 VpnAbility 在系统 onCreate 里的那一步。
+ */
+export function parseLaunchPayload(raw: string | undefined): ILaunchPayload | undefined {
+    if (raw === undefined || raw.length === 0) {
+        return undefined;
+    }
+    try {
+        const fields = JSON.parse(raw) as Record<string, Object>;
+        if (!fields) {
+            // 'null'、'0'、'""' 都走到这儿：在 null 上取属性是会抛的，先挡掉。
+            return undefined;
+        }
+        const config = fields['config'];
+        if (typeof config !== 'string' || config.length === 0) {
+            return undefined;
+        }
+        const payload: ILaunchPayload = {
+            config: config,
+            statsPort: fields['statsPort'] as number,
+            directTag: fields['directTag'] as string,
+            proxyTag: fields['proxyTag'] as string,
+        };
+        return payload;
+    } catch (error) {
+        return undefined;
+    }
 }
 
 /**

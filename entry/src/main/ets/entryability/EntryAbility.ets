@@ -5,6 +5,7 @@ import { BUNDLE_NAME } from 'BuildProfile';
 import Logger from '../utils/Logging';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
 import { ConfigManager } from '../core/config/ConfigManager';
+import { VPN_ABILITY_NAME } from '../core/vpnlaunch/LaunchModel';
 
 const TAG = "Hv2ray-EntryAbility";
 
@@ -60,7 +61,7 @@ export default class EntryAbility extends UIAbility {
         Logger.Info(TAG, `startBackgroundRunning`);
         try {
             const WANT_AGENT_INFO: wantAgent.WantAgentInfo = {
-                wants: [{ bundleName: BUNDLE_NAME, abilityName: "VpnAbility" }],
+                wants: [{ bundleName: BUNDLE_NAME, abilityName: VPN_ABILITY_NAME }],
                 actionType: wantAgent.OperationType.START_ABILITY,
                 requestCode: 0,
                 wantAgentFlags: [wantAgent.WantAgentFlags.UPDATE_PRESENT_FLAG]
