@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，增删改与批量导入的全部判断，
- * 以及 groups.json / settings.json / connections/<id>.json 的解析与渲染。
+ * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，连接的增删改、
+ * 批量导入与订阅字段的全部判断，以及 groups.json / settings.json / connections/<id>.json 的解析与渲染。
  *
  * 这个文件不 import fs / application / BuildProfile，也不 import ConfigCommon 的读写函数：
  * 读的时候输入是**已经摊平的文件文本**（ingestRecords），写的时候输出是**哪个相对路径该写什么**
@@ -24,7 +24,8 @@ import { Ctor, extendsBase } from '../common/SerializableTypes';
 import { connectionConfigPath, GROUPS_FILE, IBackupFileEntry, SETTINGS_FILE } from '../backup/BackupModel';
 import { ConfigRoot } from './Config';
 import { JsonObject } from './ConfigDefs';
-import { IGroup, IImportedConnection, IImportSummary } from './ConfigRecords';
+import { IGroup, IGroupSubscription, IImportedConnection, IImportSummary,
+    DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID, emptyGroupSubscription, readGroupSubscription } from './ConfigRecords';
 import { Connection } from './Connection';
 import { WireGuardSettings } from './WgSettings';
 
@@ -88,6 +89,8 @@ export interface IImportPlan {
     ok: boolean;
     summary: IImportSummary;
     changes: IConfigChanges;
+    /** 本次写入的订阅时间（0 = 这个组不是订阅组，没有打时间戳）。 */
+    subscriptionUpdatedAt: number;
 }
 
 /** 连接与分组的 id 由它生成。界面给随机串，用例给确定序列，否则断言写不了新建连接的 id。 */
@@ -95,6 +98,17 @@ export type ConfigIdGenerator = () => string;
 
 function noChanges(): IConfigChanges {
     return { writes: [], deletes: [] };
+}
+
+/**
+ * groups.json 里的订阅槽归一化：字段缺失（老配置）、不是对象、address 是空串或只有空格——
+ * 统一变成一个"不是订阅组"的完整对象，让后面每一步都能直接读 address。
+ * 规则本体在 ConfigRecords.readGroupSubscription，备份快照走的是同一个函数；
+ * 两处各写一遍就是"备份里带着、读回来没了"的入口。
+ */
+function normalizeGroupSubscription(group: IGroup): void {
+    const read = readGroupSubscription(group);
+    group.subscription = read === undefined ? emptyGroupSubscription() : read;
 }
 
 /**
@@ -343,6 +357,8 @@ export class ConfigModel {
         const root = parseRecordText(Hv2rayConfigRoot, groupsText, GROUPS_FILE);
         if (root) {
             for (const group of root.groups) {
+                // 读边界归一化：磁盘上的 subscription 可能是老配置里没有、也可能是人手改坏了一半。
+                normalizeGroupSubscription(group);
                 this.groups.set(group.id, group);
             }
 
@@ -360,25 +376,28 @@ export class ConfigModel {
         this.seedDefaultGroups();
     }
 
-    /** 默认组与订阅组的兜底：配置文件里没有它们就补上，界面才有地方放连接。 */
+    /**
+     * 兜底组的种子：配置文件里没有它们就补上，界面才有地方放连接（"换组"和导入都需要落点）。
+     * id 用 ConfigRecords 里的常量——界面要按同一批 id 判断"这个组不给删"，两处各写一遍字面量就是不同源。
+     */
     public seedDefaultGroups(): void {
-        // check if 'default' group exists
-        if (!this.groups.has('default')) {
+        if (!this.groups.has(DEFAULT_GROUP_ID)) {
             const defaultGroup: IGroup = {
-                id: 'default',
+                id: DEFAULT_GROUP_ID,
                 name: 'Default',
-                connections: []
+                connections: [],
+                subscription: emptyGroupSubscription()
             };
 
             this.groups.set(defaultGroup.id, defaultGroup);
         }
 
-        // check if 'subscription' group exists
-        if (!this.groups.has('subscription')) {
+        if (!this.groups.has(SUBSCRIPTION_GROUP_ID)) {
             const subscriptionGroup: IGroup = {
-                id: 'subscription',
+                id: SUBSCRIPTION_GROUP_ID,
                 name: 'Subscription',
-                connections: []
+                connections: [],
+                subscription: emptyGroupSubscription()
             };
 
             this.groups.set(subscriptionGroup.id, subscriptionGroup);
@@ -436,7 +455,9 @@ export class ConfigModel {
                 return { id: group.id, created: false, changes: noChanges() };
             }
         }
-        const created: IGroup = { id: this.makeId(), name: trimmed, connections: [] };
+        const created: IGroup = {
+            id: this.makeId(), name: trimmed, connections: [], subscription: emptyGroupSubscription()
+        };
         this.groups.set(created.id, created);
         return {
             id: created.id,
@@ -457,15 +478,20 @@ export class ConfigModel {
      * 逐条 candidate 逐个 loadConnectionFromFile，N 条订阅最坏 O(N²) 次打开文件；而且新建连接的
      * 正文当时是 fire-and-forget 写出去的，同一批里重复的端点能不能被认同取决于那次写有没有完成。
      * 现在匹配只看 planned（existingContents 的副本 + 本次已计划正文的连接），结果与写的调度无关。
+     *
+     * importedAt 由调用方给（界面上是 Date.now()，用例给固定值）：时间戳是这次导入的事实之一，
+     * 但决策层不该自己去取时钟——那会让每个用例都依赖运行时刻。目标组带订阅地址时把
+     * subscription.updatedAt 推进到它；普通组不受影响。本期只有界面读这个值（显示"上次更新于"），
+     * 没有自动刷新，所以不存 updateInterval——存了不用就是 Qv2ray 那个没有任何写入点的 importSource。
      */
     public planImport(groupId: string, entries: IImportedConnection[],
-        existingContents: Map<string, ConfigRoot>): IImportPlan {
+        existingContents: Map<string, ConfigRoot>, importedAt: number): IImportPlan {
         const summary: IImportSummary = { created: 0, updated: 0, skipped: 0 };
         const group = this.groups.get(groupId);
         if (!group) {
             Logger.Error(TAG, `cannot import into unknown group ${groupId}`);
             summary.skipped = entries.length;
-            return { ok: false, summary: summary, changes: noChanges() };
+            return { ok: false, summary: summary, subscriptionUpdatedAt: 0, changes: noChanges() };
         }
 
         const planned = new Map<string, ConfigRoot>();
@@ -513,9 +539,19 @@ export class ConfigModel {
             summary.created += 1;
         }
 
+        const isSubscription = group.subscription.address.length > 0;
+        if (isSubscription) {
+            group.subscription.updatedAt = importedAt;
+        }
+
         // 连接正文在前、groups.json 在后：索引写成功时它指向的文件已经在磁盘上了。
         writes.push(this.renderGroupsRecord());
-        return { ok: true, summary: summary, changes: { writes: writes, deletes: [] } };
+        return {
+            ok: true,
+            summary: summary,
+            subscriptionUpdatedAt: isSubscription ? importedAt : 0,
+            changes: { writes: writes, deletes: [] }
+        };
     }
 
     public planRemove(connId: string): IOperationPlan {

@@ -7,14 +7,66 @@
  *
  * IGroup 就是 groups.json 里 groups 数组的元素；连接索引（id/name/metadata）在
  * Connection.ets，内核配置正文在 connections/<id>.json，两者都由 BackupModel 定义路径。
+ *
+ * subscription 是**必填**而不是可选的：普通组带一个 address 为空串的订阅槽。理由有两条。
+ * 一是 Qv2ray 把 isSubscription 与 address 分开存，两者会各自漂（磁盘上真的存在
+ * "isSubscription=true 但地址为空"的组）；这里让"是不是订阅组"只剩一个判据。
+ * 二是本仓的渲染器无条件写整条记录（对照 docs/qv2ray-group-subscription.md 里 Qv2ray
+ * "等于默认值就不写"的序列化语义），groups.json 因此始终自描述、可读可手改。
  */
 
 import { ConfigRoot } from './Config';
+
+/** 组上的订阅信息。没有独立文件，只内联在 groups.json 的组记录里。 */
+export interface IGroupSubscription {
+    /** 订阅正文的地址；空串 = 这个组不是订阅组。 */
+    address: string;
+    /** 上次成功导入这份订阅的时间（epoch 毫秒）；0 = 从未。本期不做自动刷新，所以只有界面在读它。 */
+    updatedAt: number;
+}
+
+/** 兜底组的固定 id：配置里没有它们时 ConfigModel.seedDefaultGroups 会补上，界面不给删。 */
+export const DEFAULT_GROUP_ID = 'default';
+export const SUBSCRIPTION_GROUP_ID = 'subscription';
+
+export function emptyGroupSubscription(): IGroupSubscription {
+    return { address: '', updatedAt: 0 };
+}
+
+/**
+ * 从任意一份组记录里读出一个可用的订阅槽；读不出完整的就是没有（返回 undefined）。
+ *
+ * 配置读盘（ConfigModel.normalizeGroupSubscription）和备份快照（BackupModel.parseSnapshotParts）
+ * 都要做这件事，规则必须同源——两处各写一遍就是"快照里带着、读回来没了"的入口。
+ * 判定只看 address：非空字符串才算订阅组。updatedAt 不参与判定，取不出正数就当 0（从没更新过）。
+ * 写法照 BackupModel 的 asField：动态字段先 typeof 再转型，不让 undefined 往下传。
+ */
+export function readGroupSubscription(raw: object): IGroupSubscription | undefined {
+    const fields = raw as Record<string, Object | undefined>;
+    const subscription = fields['subscription'];
+    // typeof null === 'object'，所以 null 要单独挡掉：JSON 里写一个 "subscription": null 是完全可能的，
+    // 漏了它下一行就会在 null 上取字段——这条路在 ConfigModel.ingestRecords 上，
+    // 而它由 EntryAbility.onCreate 直接 await，崩掉就是启动时不再保存配置、也不申请长时任务。
+    if (typeof subscription !== 'object' || subscription === null) {
+        return undefined;
+    }
+    const subFields = subscription as Record<string, Object | undefined>;
+    const address = subFields['address'];
+    if (typeof address !== 'string' || address.trim().length === 0) {
+        return undefined;
+    }
+    const updatedAt = subFields['updatedAt'];
+    return {
+        address: address.trim(),
+        updatedAt: (typeof updatedAt === 'number' && updatedAt > 0) ? updatedAt : 0
+    };
+}
 
 export interface IGroup {
     id: string;
     name: string;
     connections: string[]; // connection id
+    subscription: IGroupSubscription;
 }
 
 /** 一条待导入的连接：名字 + 完整内核配置。 */

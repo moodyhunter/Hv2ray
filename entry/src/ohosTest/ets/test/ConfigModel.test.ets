@@ -28,7 +28,12 @@ import {
     IImportPlan,
     IOperationPlan
 } from '../../../main/ets/core/config/ConfigModel';
-import { IGroup, IImportedConnection } from '../../../main/ets/core/config/ConfigRecords';
+import {
+    DEFAULT_GROUP_ID,
+    IGroup,
+    IImportedConnection,
+    SUBSCRIPTION_GROUP_ID
+} from '../../../main/ets/core/config/ConfigRecords';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 
 // ---------------------------------------------------------------- 测试输入
@@ -61,6 +66,12 @@ function entryOf(name: string, protocol: string, address: string, port: number):
 function emptyContents(): Map<string, ConfigRoot> {
     return new Map<string, ConfigRoot>();
 }
+
+/**
+ * planImport 要一个明确的时间戳（界面上是 Date.now()）。用例给定值：断言 subscription.updatedAt
+ * 写得出来，而且不会因为跑到半夜就变红。
+ */
+const FIXED_IMPORT_AT = 1700000000000;
 
 /** 建一个 fresh 模型：默认组 + 订阅组都在，连接索引为空。 */
 function seededModel(): ConfigModel {
@@ -196,8 +207,11 @@ export default function configModelTest() {
         it('seeds_default_and_subscription_groups_only_once', TestType.FUNCTION, (): void => {
             const model = seededModel();
             model.ingestRecords(undefined, undefined);
-            expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
-            expect(model.allGroups.get('default')?.name).assertEqual('Default');
+            // 用 ConfigRecords 里的常量而不是字面量：界面按同一批 id 判断"这个组不给删"，
+            // 两边各写一遍字面量就没有任何机械保证了。
+            expect(Array.from(model.allGroups.keys()).join(','))
+                .assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
+            expect(model.allGroups.get(DEFAULT_GROUP_ID)?.name).assertEqual('Default');
         });
 
         it('reuses_a_group_with_the_same_name_and_writes_nothing_for_it', TestType.FUNCTION, (): void => {
@@ -226,7 +240,7 @@ export default function configModelTest() {
             model.planAddConnection('subscription', 'node-a', rootOf('vmess', 'a.example', 443));
 
             const plan: IImportPlan = model.planImport('subscription',
-                [entryOf('node-a', 'ss', 'b.example', 8388)], emptyContents());
+                [entryOf('node-a', 'ss', 'b.example', 8388)], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.ok).assertTrue();
             expect(plan.summary.updated).assertEqual(1);
             expect(plan.summary.created).assertEqual(0);
@@ -243,7 +257,8 @@ export default function configModelTest() {
             const contents = new Map<string, ConfigRoot>();
             contents.set('c1', rootOf('vmess', 'a.example', 443));
 
-            const plan = model.planImport('subscription', [entryOf('renamed-node', 'vmess', 'a.example', 443)], contents);
+            const plan = model.planImport('subscription', [entryOf('renamed-node', 'vmess', 'a.example', 443)],
+                contents, FIXED_IMPORT_AT);
             expect(plan.summary.updated).assertEqual(1);
             expect(plan.summary.created).assertEqual(0);
             // 改名不换实例：界面靠 Connection 自己的 @Trace name 刷新。
@@ -257,7 +272,7 @@ export default function configModelTest() {
             // 原先这取决于"刚 fire-and-forget 出去的文件写完没有"，会偶发开出两条。
             const plan = model.planImport('subscription',
                 [entryOf('node-a', 'vmess', 'same.example', 443), entryOf('node-b', 'vmess', 'same.example', 443)],
-                emptyContents());
+                emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(1);
             expect(plan.summary.updated).assertEqual(1);
             expect(model.allConnections.size).assertEqual(1);
@@ -267,7 +282,7 @@ export default function configModelTest() {
         it('creates_a_connection_when_neither_match_hits', TestType.FUNCTION, (): void => {
             const model = seededModel();
             const plan = model.planImport('subscription', [entryOf('node-new', 'vmess', 'new.example', 1234)],
-                emptyContents());
+                emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(1);
             expect(model.getConnection('c1')?.name).assertEqual('node-new');
             // 顺序也要钉：连接正文在前，索引在后。
@@ -278,7 +293,7 @@ export default function configModelTest() {
             const model = seededModel();
             const plan = model.planImport('subscription',
                 [entryOf('n1', 'vmess', 'h1.example', 1), entryOf('n2', 'vmess', 'h2.example', 2),
-                    entryOf('n3', 'vmess', 'h3.example', 3)], emptyContents());
+                    entryOf('n3', 'vmess', 'h3.example', 3)], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(3);
             // 逐条调用做不到这件事：同一个 groups.json 只该写一次。
             const groupsWrites = plan.changes.writes.filter((write): boolean => write.path === GROUPS_FILE);
@@ -289,7 +304,7 @@ export default function configModelTest() {
         it('skips_everything_for_an_unknown_group', TestType.FUNCTION, (): void => {
             const model = seededModel();
             const plan = model.planImport('no-such-group', [entryOf('n1', 'vmess', 'h1.example', 1),
-                entryOf('n2', 'vmess', 'h2.example', 2)], emptyContents());
+                entryOf('n2', 'vmess', 'h2.example', 2)], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.ok).assertFalse();
             expect(plan.summary.skipped).assertEqual(2);
             expect(plan.summary.created).assertEqual(0);
@@ -314,7 +329,7 @@ export default function configModelTest() {
             const plan = model.planImport('subscription', [
                 { name: 'x', content: noAddress },
                 { name: 'y', content: noAddress }
-            ], emptyContents());
+            ], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(2);
         });
 
@@ -388,7 +403,7 @@ export default function configModelTest() {
                 entryOf('node-a', 'vmess', '1.2.3.4', 443),
                 entryOf('node-a', 'vmess', '2001:db8::1', 443)
             ];
-            const plan = model.planImport('subscription', entries, emptyContents());
+            const plan = model.planImport('subscription', entries, emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(2);
             expect(plan.summary.updated).assertEqual(0);
             expect(memberIds(model, 'subscription')).assertEqual('c1,c2');
@@ -404,17 +419,17 @@ export default function configModelTest() {
                 entryOf('node-a', 'vmess', '1.2.3.4', 443),
                 entryOf('node-a', 'vmess', '2001:db8::1', 443)
             ];
-            expect(model.planImport('subscription', entries, emptyContents()).summary.created)
+            expect(model.planImport('subscription', entries, emptyContents(), FIXED_IMPORT_AT).summary.created)
                 .assertEqual(2);
 
             const contents = new Map<string, ConfigRoot>();
             contents.set('c1', rootOf('vmess', '1.2.3.4', 443));
             contents.set('c2', rootOf('vmess', '2001:db8::1', 443));
 
-            const same = model.planImport('subscription', entries, contents);
+            const same = model.planImport('subscription', entries, contents, FIXED_IMPORT_AT);
             expect(same.summary.created).assertEqual(0);
             expect(same.summary.updated).assertEqual(2);
-            const flipped = model.planImport('subscription', [entries[1], entries[0]], contents);
+            const flipped = model.planImport('subscription', [entries[1], entries[0]], contents, FIXED_IMPORT_AT);
             expect(flipped.summary.created).assertEqual(0);
             expect(flipped.summary.updated).assertEqual(2);
             expect(model.allConnections.size).assertEqual(2);
@@ -434,7 +449,7 @@ export default function configModelTest() {
 
             const plan = model.planImport('subscription',
                 [entryOf('node-a', 'vmess', '2001:db8::1', 443), entryOf('node-a', 'vmess', '1.2.3.4', 443)],
-                contents);
+                contents, FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(1);
             expect(plan.summary.updated).assertEqual(1);
             expect(memberIds(model, 'subscription')).assertEqual('c1,c2');
@@ -448,7 +463,7 @@ export default function configModelTest() {
             const plan = model.planImport('subscription', [
                 { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') },
                 { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-two') }
-            ], emptyContents());
+            ], emptyContents(), FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(2);
             expect(connectionText(plan.changes, 'c1').includes('uuid-one')).assertTrue();
             expect(connectionText(plan.changes, 'c2').includes('uuid-two')).assertTrue();
@@ -459,7 +474,7 @@ export default function configModelTest() {
             const repeated = model.planImport('subscription', [
                 { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') },
                 { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') }
-            ], contents);
+            ], contents, FIXED_IMPORT_AT);
             expect(repeated.summary.created).assertEqual(0);
             expect(repeated.summary.updated).assertEqual(2);
             expect(model.allConnections.size).assertEqual(2);
@@ -473,7 +488,7 @@ export default function configModelTest() {
             contents.set('c1', rootOf('vmess', 'old.example', 443));
 
             const plan = model.planImport('subscription', [entryOf('node-a', 'vmess', 'new.example', 443)],
-                contents);
+                contents, FIXED_IMPORT_AT);
             expect(plan.summary.created).assertEqual(0);
             expect(plan.summary.updated).assertEqual(1);
             expect(model.allConnections.size).assertEqual(1);
@@ -557,6 +572,97 @@ export default function configModelTest() {
             expect(model.allGroups.size).assertEqual(0);
             model.ingestRecords(undefined, undefined);
             expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
+        });
+
+        // ------------------------------------------------------------ 组：增删改查与订阅
+
+        it('seeds_every_group_with_an_empty_subscription_slot', TestType.FUNCTION, (): void => {
+            // 订阅槽是必填的：每个组都带一个 address 为空的槽，界面上"是不是订阅组"就只有
+            // address 一个判据，groups.json 也一直自描述（对照 Qv2ray 的"等于默认值就不写"）。
+            const model = seededModel();
+            for (const group of Array.from(model.allGroups.values())) {
+                expect(group.subscription.address).assertEqual('');
+                expect(group.subscription.updatedAt).assertEqual(0);
+            }
+            const text = model.renderGroupsRecord().content;
+            expect(text.includes('"subscription": {')).assertTrue();
+            expect(text.includes('"address": ""')).assertTrue();
+        });
+
+        it('normalizes_a_half_written_subscription_to_none', TestType.FUNCTION, (): void => {
+            // groups.json 是人也能改的文件。只有 updatedAt、或 address 是空白，都当"没有订阅"——
+            // 留着的话"是不是订阅组"就有第二个判据，正是 Qv2ray 里 isSubscription 与 address 各自漂的坑。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":{"updatedAt":12}}],'
+                + '"connections":[]}', undefined);
+            const group = model.getGroup('default');
+            expect(group !== undefined).assertTrue();
+            if (group === undefined) {
+                return;
+            }
+            expect(group.subscription.address).assertEqual('');
+            expect(group.subscription.updatedAt).assertEqual(0);
+        });
+
+        it('survives_a_null_subscription_field', TestType.FUNCTION, (): void => {
+            // `"subscription": null` 是写得出来的（人改过、或别的工具生成的）。typeof null === 'object'，
+            // 少一道 null 守卫就会在读盘时抛——而这条路是 EntryAbility.onCreate 直接 await 的，
+            // 抛出去就是后面不再保存配置、也不申请长时任务。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":null}],"connections":[]}', undefined);
+            const group = model.getGroup('default');
+            expect(group !== undefined).assertTrue();
+            if (group === undefined) {
+                return;
+            }
+            expect(group.subscription.address).assertEqual('');
+            expect(group.subscription.updatedAt).assertEqual(0);
+        });
+
+        it('trims_the_subscription_address_and_forgives_a_bad_timestamp', TestType.FUNCTION, (): void => {
+            // address 是"是不是订阅组"的唯一判据，也是真要去抓取的地址：两侧的空格必须在读边界去掉，
+            // 否则同一份订阅会被认成两组不同的地址。updatedAt 写成字符串（人改的）不能变成 NaN，
+            // 只当"从没更新过"。这条判定与 BackupModel.parseSnapshotParts 用的是同一份
+            // （ConfigRecords.readGroupSubscription），两处不许各写一遍。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":{"address":"  https://example.test/sub?token=1  ","updatedAt":"1700000000000"}}],'
+                + '"connections":[]}', undefined);
+            const group = model.getGroup(DEFAULT_GROUP_ID);
+            expect(group !== undefined).assertTrue();
+            if (group === undefined) {
+                return;
+            }
+            expect(group.subscription.address).assertEqual('https://example.test/sub?token=1');
+            expect(group.subscription.updatedAt).assertEqual(0);
+            // 地址 trimmed 之后仍然算订阅组：判据只剩 address 一个，不能再要求"恰好没空格"。
+            expect(model.renderGroupsRecord().content.includes('"address": "https://example.test/sub?token=1"'))
+                .assertTrue();
+        });
+
+        it('stamps_the_subscription_time_only_for_a_subscription_group', TestType.FUNCTION, (): void => {
+            // 改订阅地址的接口还要后面一步才有，这里从 groups.json 读进一个带地址的组：
+            // 这条要钉的是"带地址的组，导入把时间打上去；普通组不打，也不返回时间戳"。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords('{"groups":[{"id":"default","name":"Default","connections":[]},'
+                + '{"id":"subscription","name":"Subscription","connections":[],"subscription":'
+                + '{"address":"https://example.test/sub"}}],"connections":[]}', undefined);
+
+            const plainRun = model.planImport('default', [entryOf('n1', 'vmess', 'h1.example', 1)],
+                emptyContents(), FIXED_IMPORT_AT);
+            expect(plainRun.ok).assertTrue();
+            expect(plainRun.subscriptionUpdatedAt).assertEqual(0);
+            expect(model.getGroup('default')?.subscription.updatedAt).assertEqual(0);
+
+            const subRun = model.planImport('subscription', [entryOf('n2', 'vmess', 'h2.example', 2)],
+                emptyContents(), FIXED_IMPORT_AT);
+            expect(subRun.subscriptionUpdatedAt).assertEqual(FIXED_IMPORT_AT);
+            expect(model.getGroup('subscription')?.subscription.updatedAt).assertEqual(FIXED_IMPORT_AT);
+            // 时间戳必须真的落到要写的那份正文里，否则界面下次读又是"从未更新"。
+            const groupsText = writeWith(subRun.changes, GROUPS_FILE);
+            expect(groupsText !== undefined && groupsText.includes(String(FIXED_IMPORT_AT))).assertTrue();
         });
     });
 }

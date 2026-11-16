@@ -13,16 +13,22 @@ import {
 import { ConfigRoot } from "./Config";
 import { readFullFile, writeTextFile } from "./ConfigCommon";
 import { ConfigModel, endpointFamilyOf, IConfigChanges, parseRecordText } from "./ConfigModel";
-import { IGroup, IImportedConnection, IImportSummary } from "./ConfigRecords";
+import {
+    DEFAULT_GROUP_ID,
+    IGroup,
+    IImportedConnection,
+    IImportSummary,
+    SUBSCRIPTION_GROUP_ID
+} from "./ConfigRecords";
 import { Connection } from "./Connection";
 import { WireGuardSettings } from "./WgSettings";
 
 const TAG = 'config/ConfigManager';
 const CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config';
 
-// 这两个类型现在定义在纯的 ConfigRecords.ts（决策层要用，决策层不能 import 这个带 fs 的文件）。
-// 从这儿转出去：调用方的 import 语句不用改。
-export { IImportedConnection, IImportSummary } from "./ConfigRecords";
+// 这几个类型和两个兜底组 id 现在定义在纯的 ConfigRecords.ts（决策层与界面都要用，
+// 决策层不能 import 这个带 fs 的文件）。从这儿转出去：调用方的 import 语句不用改。
+export { IImportedConnection, IImportSummary, DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID } from "./ConfigRecords";
 
 /**
  * Notified whenever the in-memory group/connection set changes, so UI that keeps a
@@ -180,10 +186,11 @@ export class ConfigManagerImpl {
     /**
      * 批量导入（订阅、机场包）：先一次性把该组的连接正文读出来交给 model 做匹配，
      * 再按它给的写计划落盘。逐条调 addConnectionToGroup 做不到"只写一次 groups.json"。
+     * 时间戳在这里取（Date.now()）：model 不碰时钟，用例才能给确定值断言 subscription.updatedAt。
      */
     public async importConnections(entries: IImportedConnection[], groupId: string): Promise<IImportSummary> {
         const existingContents = await this.readGroupContents(groupId);
-        const plan = this.model.planImport(groupId, entries, existingContents);
+        const plan = this.model.planImport(groupId, entries, existingContents, Date.now());
         if (!plan.ok) {
             return plan.summary;
         }

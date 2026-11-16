@@ -293,6 +293,32 @@ export default function backupModelTest() {
             expect(metadata['subscription']).assertEqual('https://example.test/sub');
         });
 
+        it('keeps_a_group_subscription_through_snapshot_and_render', TestType.FUNCTION, (): void => {
+            // 订阅信息只内联在 groups.json 的组记录里，没有独立文件。而 parseSnapshotParts 是
+            // 重建对象、不是搬运：这里不显式把 subscription 读出来，还原一次备份就把用户的订阅地址丢了。
+            const snapshot = parseSnapshotParts(JSON.parse(groupsFileContent(
+                '[{"id":"sub","name":"Sub","connections":[],"subscription":'
+                + '{"address":"https://example.test/sub","updatedAt":1700000000000}}]', '[]')) as object, []);
+
+            const subscription = snapshot.groups[0].subscription;
+            expect(subscription !== undefined).assertTrue();
+            expect(subscription?.address).assertEqual('https://example.test/sub');
+            expect(subscription?.updatedAt).assertEqual(1700000000000);
+
+            // 再摊回配置文件，字段还在：备份的两侧走的是同一条路。
+            const files = renderBackupConfigFiles(snapshot);
+            const groupsFile = files.find((file): boolean => file.path === GROUPS_FILE);
+            expect(groupsFile?.content.includes('"address": "https://example.test/sub"')).assertTrue();
+        });
+
+        it('drops_a_half_written_group_subscription', TestType.FUNCTION, (): void => {
+            // 只有 updatedAt、没有 address 的订阅槽当没有——与 ConfigModel 读盘同一套规则
+            // （两边共用 ConfigRecords.readGroupSubscription，所以不可能一处认一处不认）。
+            const snapshot = parseSnapshotParts(JSON.parse(groupsFileContent(
+                '[{"id":"g","name":"G","connections":[],"subscription":{"updatedAt":12}}]', '[]')) as object, []);
+            expect(snapshot.groups[0].subscription).assertUndefined();
+        });
+
         it('reports_a_missing_groups_file_as_fatal', TestType.FUNCTION, (): void => {
             const collected = collectBackupSnapshot([]);
 

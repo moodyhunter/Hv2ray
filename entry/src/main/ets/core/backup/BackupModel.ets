@@ -8,7 +8,14 @@
  *   （用例在 entry/src/ohosTest/ets/test/BackupModel.test.ets）；
  * - 应用内的导出导入和系统级 BackupExtensionAbility 共用同一套格式、校验与决策规则。
  * 读写文件的部分在 core/backup/BackupStore.ets，它只搬运这里定义的数据。
+ *
+ * 唯一的外部 import 是 core/config/ConfigRecords.ts 里的订阅形状：这个文件不 import fs，
+ * ConfigRecords 也不 import 任何带 fs 的模块，所以两边都不会把文件系统拖进来。
+ * 订阅字段只在 groups.json 里，没有独立文件，所以它的词汇必须两边同源——和
+ * GROUPS_FILE / connectionConfigPath 由这里单向提供给 ConfigModel 是同一个理由。
  */
+
+import { IGroupSubscription, readGroupSubscription } from '../config/ConfigRecords';
 
 /** 每个备份文件里的格式标识，用来拒绝其它来源的 JSON。 */
 export const BACKUP_FORMAT = 'hv2ray-backup';
@@ -35,6 +42,14 @@ export interface IBackupGroup {
     id: string;
     name: string;
     connections: string[];
+    /**
+     * 组上的订阅槽，形状与 ConfigRecords.IGroupSubscription 同一个来源。
+     * 这里是可选而 IGroup 里是必填：快照要能装下老备份（根本没有这个字段）和人手改坏的半成品，
+     * "读出来一定要完整"这条不变量归 ConfigModel 的读路径保证（normalizeGroupSubscription）。
+     * 不在这里把它读出来，还原一次备份就会把用户的订阅地址丢掉——parseSnapshotParts 是重建对象，
+     * 不是搬运，未知字段会被丢掉。
+     */
+    subscription?: IGroupSubscription;
 }
 
 export interface IBackupConnection {
@@ -265,7 +280,14 @@ export function parseSnapshotParts(raw: object, issues: IBackupIssue[]): IBackup
                     }
                 }
             }
-            snapshot.groups.push({ id: id, name: readStringField(item, 'name'), connections: members });
+            // 订阅槽要跟着快照走：这里不读出来，还原一次备份就把用户的订阅地址丢了
+            // （parseSnapshotParts 是重建对象，不是搬运，未知字段会被丢掉）。
+            const group: IBackupGroup = { id: id, name: readStringField(item, 'name'), connections: members };
+            const subscription = readGroupSubscription(item);
+            if (subscription !== undefined) {
+                group.subscription = subscription;
+            }
+            snapshot.groups.push(group);
         }
     }
 
