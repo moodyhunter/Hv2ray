@@ -20,6 +20,7 @@ import { ConfigRoot } from '../../../main/ets/core/config/Config';
 import {
     ConfigIdGenerator,
     ConfigModel,
+    endpointFamilyOf,
     endpointKeyOf,
     identityKeyOf,
     IConfigChanges,
@@ -329,6 +330,54 @@ export default function configModelTest() {
             expect(endpointKeyOf(socks)).assertEqual('socks|h|1');
             expect(identityKeyOf(socks)).assertEqual('socks|h|1');
             expect(identityKeyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
+        });
+
+        // ------------------------------------------------------------ 族属标记
+
+        it('labels_a_literal_ip_with_its_family', TestType.FUNCTION, (): void => {
+            // 那一行只有三个取值：'IPv4' / 'IPv6' / 空串。两个常量在 ConfigModel 里没有导出，
+            // 界面原样显示这个串，所以用例按字面量钉——改串就是改界面文案，得连着一起改。
+            expect(endpointFamilyOf(rootOf('vmess', '1.2.3.4', 443))).assertEqual('IPv4');
+            expect(endpointFamilyOf(rootOf('vmess', '2001:db8::1', 443))).assertEqual('IPv6');
+            // 正文里写成 "[2001:db8::1]"（跟端口连写时必须这么写）是同一台机器；大写十六进制要认；
+            // "::1" 这种缩写形式仍然是 IPv6。
+            expect(endpointFamilyOf(rootOf('vmess', '[2001:db8::1]', 443))).assertEqual('IPv6');
+            expect(endpointFamilyOf(rootOf('vmess', '2001:DB8::1', 443))).assertEqual('IPv6');
+            expect(endpointFamilyOf(rootOf('vmess', '::1', 443))).assertEqual('IPv6');
+        });
+
+        it('leaves_a_domain_alone_when_no_family_can_be_told', TestType.FUNCTION, (): void => {
+            // 只有字面量 IP 才标：域名解析到 v4 还是 v6 是 DNS 的事，这一层不猜，也不退一步去写地址
+            // （原先同名提示那三级里的"说不出族属就贴地址"已经退役——列表上那一行现在只说族属）。
+            expect(endpointFamilyOf(rootOf('vmess', 'a.example', 443))).assertEqual('');
+            // 域名里出现数字不算 IPv4；每一段过一遍 ≤255 才能把 "999.1.1.1" 这种挡掉。
+            expect(endpointFamilyOf(rootOf('vmess', '1.2.3.4.example', 443))).assertEqual('');
+            expect(endpointFamilyOf(rootOf('vmess', '999.1.1.1', 443))).assertEqual('');
+            expect(endpointFamilyOf(rootOf('vmess', '256.0.0.1', 443))).assertEqual('');
+            // 只带一个 ':' 的不是 IPv6：那是把 "1.2.3.4:443" 整段写进 address 的手滑，
+            // 认成 v6 就是贴一个错的族属，比不贴更坏。
+            expect(endpointFamilyOf(rootOf('vmess', '1.2.3.4:443', 8443))).assertEqual('');
+        });
+
+        it('says_nothing_when_the_endpoint_cannot_be_read', TestType.FUNCTION, (): void => {
+            // 没有正文（读不到、或还没落盘）就说不出族属：留空，而不是给一个"未知"。
+            expect(endpointFamilyOf(undefined)).assertEqual('');
+            // 端点的任何一段取不出来都算"说不出端点"。判定只有 primaryEndpoint 一份，
+            // 所以这里缺什么都是同一个答案：空串（与 endpointKeyOf 那一条钉的是同一批形状）。
+            expect(endpointFamilyOf(JSON.parse('{}') as ConfigRoot)).assertEqual('');
+            expect(endpointFamilyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
+            expect(endpointFamilyOf(JSON.parse('{"outbounds":[{"protocol":"vmess"}]}') as ConfigRoot)).assertEqual('');
+            expect(endpointFamilyOf(
+                JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4"}}]}') as ConfigRoot))
+                .assertEqual('');
+            expect(endpointFamilyOf(
+                JSON.parse('{"outbounds":[{"settings":{"address":"1.2.3.4","port":443}}]}') as ConfigRoot))
+                .assertEqual('');
+            // address 是空串也走这一支：端点说不出来，和"域名"那种说得出来但标不出是两回事，
+            // 只是界面上的结果相同。
+            expect(endpointFamilyOf(
+                JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"","port":443}}]}') as ConfigRoot))
+                .assertEqual('');
         });
 
         it('keeps_same_named_nodes_with_different_addresses_apart', TestType.FUNCTION, (): void => {

@@ -5,12 +5,14 @@ import fs from '@ohos.file.fs';
 import {
     CONNECTIONS_DIR,
     connectionConfigPath,
+    connectionIdOfConfigPath,
     GROUPS_FILE,
+    IBackupFileEntry,
     SETTINGS_FILE
 } from "../backup/BackupModel";
 import { ConfigRoot } from "./Config";
 import { readFullFile, writeTextFile } from "./ConfigCommon";
-import { ConfigModel, IConfigChanges, parseRecordText } from "./ConfigModel";
+import { ConfigModel, endpointFamilyOf, IConfigChanges, parseRecordText } from "./ConfigModel";
 import { IGroup, IImportedConnection, IImportSummary } from "./ConfigRecords";
 import { Connection } from "./Connection";
 import { WireGuardSettings } from "./WgSettings";
@@ -29,9 +31,11 @@ export { IImportedConnection, IImportSummary } from "./ConfigRecords";
 export type ConfigChangeListener = () => void;
 
 /**
- * 配置的文件读写后端 + 进程内单例。这里只剩四件事：定路径、读正文、把 ConfigModel 生成的写计划
- * 落盘、通知界面。所有决策与记录格式在 core/config/ConfigModel.ets——与 core/backup/ 的
- * Model/Store、core/vpnlaunch/ 的 Model/Launcher 同一个切法。
+ * 配置的文件读写后端 + 进程内单例。这里只剩五件事：定路径、读正文、把 ConfigModel 生成的写计划
+ * 落盘、通知界面，以及持有那份**只在进程内**的连接族属缓存（族属是从正文里算出来的派生值，
+ * 不落盘，因此它的失效点全部在本层，不扩到磁盘格式里去）。所有决策与记录格式在
+ * core/config/ConfigModel.ets——与 core/backup/ 的 Model/Store、core/vpnlaunch/ 的 Model/Launcher
+ * 同一个切法。
  *
  * 公共 API 与拆分前一字不改，包括返回值语义：布尔表示"落盘是否成功"，不是"内存改没改"；
  * 失败只记日志，文案由界面自己决定。@Trace 的活状态现在在 model 里，这里只把同一个实例交出去——
@@ -43,6 +47,14 @@ export class ConfigManagerImpl {
     // id 生成器注入给模型：界面上要不可猜的随机串，ConfigModel.test.ets 里要给确定序列。
     private model: ConfigModel = new ConfigModel(generateRandomString);
     private listeners: ConfigChangeListener[] = [];
+    /**
+     * 每条连接的族属（connId → 'IPv4' / 'IPv6' / 空串）。它是从 connections/<id>.json 里算出来的
+     * 派生值，**不落盘**：groups.json 里不加字段，备份格式也不动，所以还原之后只能重算。
+     * 失效规则只有一条：正文被写进来就跟着更新（正文就在手上，删条目等于下一次白读一遍盘）、
+     * 正文被删掉就清条目、loadConfigurations / reloadConfigurations 让磁盘重新成为准时整片清空。
+     * 只改名字、归属、订阅槽的改动不动正文，因此也不动这份缓存。
+     */
+    private familyByConnection: Map<string, string> = new Map();
 
     constructor() {
         try {
@@ -101,7 +113,7 @@ export class ConfigManagerImpl {
     /**
      * 把配置目录指到别处，只给真机用例用：单例的路径在构造时就定成用户的配置目录了，
      * 用例要是直接跑，就会在设备上盖掉现有的 groups.json / connections/。
-     * 换完目录要自己调 reloadConfigurations()，让内存里的分组和连接跟着新目录走。
+     * 换完目录要自己调 reloadConfigurations()，让内存里的分组、连接和族属缓存都跟着新目录走。
      */
     public setConfigDirForTest(dir: string): void {
         if (dir.length === 0) {
@@ -119,11 +131,17 @@ export class ConfigManagerImpl {
         const groupsText = await this.readText(GROUPS_FILE);
         const settingsText = await this.readText(SETTINGS_FILE);
         this.model.ingestRecords(groupsText, settingsText);
+
+        // 族属缓存在这里作废：磁盘重新成为准，逐条重算是唯一能保证一致的做法。
+        // 代价要说明白——清空之后列表上**先还是上一批连接的那些旧标记**（旧行实例还没被丢掉），
+        // 界面按 familyOf 取完值之后才整片换成新值。这不是"原子"的一次到位，与 1be802e 那次
+        // （靠 reload + 通知重建派生视图）的行为一致。
+        this.familyByConnection.clear();
     }
 
     /**
      * 从磁盘重新读一遍配置。还原备份之后用它把新数据推进内存，
-     * 并通知所有持有派生视图的界面重建。
+     * 并通知所有持有派生视图的界面重建。族属缓存由 loadConfigurations 那一步清空（这里不重复）。
      */
     public async reloadConfigurations(): Promise<void> {
         this.model.clear();
@@ -136,6 +154,9 @@ export class ConfigManagerImpl {
         if (!plan.ok) {
             return;
         }
+        // 缓存先更新再落盘：notifyChanged() 之后界面就会去取值，写失败时内存里这条也已经存在了
+        // （AGENTS.md 第 8 节：写失败只记日志），按 model 给的那份正文标是当时唯一说得出的答案。
+        this.cacheFamiliesOfWrites(plan.changes.writes);
         await this.applyChanges(plan.changes);
         this.notifyChanged();
     }
@@ -166,6 +187,7 @@ export class ConfigManagerImpl {
         if (!plan.ok) {
             return plan.summary;
         }
+        this.cacheFamiliesOfWrites(plan.changes.writes);
         await this.applyChanges(plan.changes);
         this.notifyChanged();
         return plan.summary;
@@ -192,11 +214,68 @@ export class ConfigManagerImpl {
         return contents;
     }
 
+    /**
+     * 界面上那一行的族属标记：'IPv4' / 'IPv6' / 空串（空串就是什么都不显示）。只读缓存，不碰磁盘。
+     * 空串**同时**表示"没算过"和"这条标不出族属"——界面这两种情况都不显示标记，所以不必分得更细；
+     * 但取值之前要先走 ensureFamilies()，否则冷启动时每一条都是空串。
+     */
+    public familyOf(connId: string): string {
+        return this.familyByConnection.get(connId) ?? '';
+    }
+
+    /**
+     * 把这一批 connId 的族属取到"当前正文对应的那份值"，仅此而已——**它不回报变化**。
+     * 哪一行要重画不是这一层能判的：cache 与 cache 自己比，看不见界面上显示的还是旧值。三条写入路径
+     * 都在 notifyChanged() 之前就把缓存更新到新值了，界面随后调用到这里的时候每个 id 都 `has()` 命中，
+     * 任何"与调用前不同"的差分必然全是空列表，而那一行还挂着旧的族属（行实例上显示的那份不会自己改）。
+     * 所以比较归界面：它拿行实例上当**前显示的值**与 familyOf() 比，不同就换新实例重画那一行；
+     * 这一层只保证"到这里之后取值取得到"。
+     * 读不到正文（索引指向一个不存在的、或被人改坏读不出的文件）、或者标不出族属（域名节点），
+     * 照样缓存空串：不缓存就等于每次配置变更都要把它们的正文重读一遍。
+     * 逐条 await 而不是并发：都是同一目录里几 KB 的小文件，并发省不了时间，只会让几个回调同时在改缓存。
+     * 这里不需要 pass 守卫：缓存只朝"从当前正文算出来的那份值"收敛，重叠的几轮最多是第二次全部命中缓存、
+     * 什么都不做，值不会漂——只是这一层不因此替界面决定谁要重画。
+     */
+    public async ensureFamilies(connIds: string[]): Promise<void> {
+        for (const connId of connIds) {
+            if (this.familyByConnection.has(connId)) {
+                continue;
+            }
+            const content = await this.loadConnectionFromFile(connId);
+            this.familyByConnection.set(connId, endpointFamilyOf(content));
+        }
+    }
+
+    /**
+     * 写计划里带着新的连接正文，就把缓存直接算到那份值上，而不是删条目——正文就在手上，
+     * 删掉等于下一次白读一遍盘。id 从路径反推（connectionIdOfConfigPath 与 ConfigModel 渲染正文时
+     * 用的是同一套词汇），不去猜"哪条 entry 落到了哪个 id"：那是 planImport 的调度，按调用顺序去对
+     * 就等于把两件本无契约关系的事钉在一起。刚渲染出来的正文解析回来，比读盘便宜得多。
+     */
+    private cacheFamiliesOfWrites(writes: IBackupFileEntry[]): void {
+        for (const write of writes) {
+            const connId = connectionIdOfConfigPath(write.path);
+            if (connId === undefined) {
+                continue;
+            }
+            this.familyByConnection.set(connId,
+                endpointFamilyOf(parseRecordText(ConfigRoot, write.content, write.path)));
+        }
+    }
+
+    /** 正文没了，条目也跟着清掉：留着会把一条已经不存在的连接标在界面上。 */
+    private dropFamilies(connIds: string[]): void {
+        for (const connId of connIds) {
+            this.familyByConnection.delete(connId);
+        }
+    }
+
     public async removeConnection(connId: string): Promise<boolean> {
         const plan = this.model.planRemove(connId);
         if (!plan.ok) {
             return false;
         }
+        this.dropFamilies([connId]);
         const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;
@@ -227,6 +306,8 @@ export class ConfigManagerImpl {
         if (!plan.ok) {
             return false;
         }
+        // 这里连路径都不用反推：connId 和正文就在参数上。改完正文不重读盘就能拿到新值，靠的是这一句。
+        this.familyByConnection.set(connId, endpointFamilyOf(content));
         const persisted = await this.applyChanges(plan.changes);
         this.notifyChanged();
         return persisted;

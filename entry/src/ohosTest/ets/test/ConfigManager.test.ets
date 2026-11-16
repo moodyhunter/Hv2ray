@@ -6,6 +6,8 @@
  * 这一层的契约只有碰文件才成立：先删后写、写失败只回布尔、删除失败不影响布尔、
  * loadConfigurations 不通知而 reloadConfigurations 通知、settings.json 只在写成功之后才推进内存、
  * 以及任何一次改动落到磁盘之后不留"索引指向不存在的正文"或"正文不被任何索引引用"。
+ * 另外还有一件只有真机才测得了的事：连接族属那份**只在进程内**的缓存（它不落盘，所以磁盘上没有
+ * 第二处真相）——首轮回填并只读一次正文、写正文时跟着更新、删正文时清条目、重载时整片清空。
  * 决策与记录格式的用例在 ConfigModel.test.ets，这里不重复；这里只补只有磁盘才有的部分。
  *
  * 这几步走的是进程内单例，所以每一步都先把目录指到用例自建的沙箱；afterAll 换回真实路径
@@ -19,7 +21,7 @@ import abilityDelegatorRegistry from '@ohos.app.ability.abilityDelegatorRegistry
 import { readFullFile, writeTextFile } from '../../../main/ets/core/config/ConfigCommon';
 import { ConfigRoot, Outbound } from '../../../main/ets/core/config/Config';
 import { ConfigChangeListener, ConfigManager } from '../../../main/ets/core/config/ConfigManager';
-import { IGroup } from '../../../main/ets/core/config/ConfigRecords';
+import { IGroup, IImportedConnection } from '../../../main/ets/core/config/ConfigRecords';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 import {
     BackupIssueCode,
@@ -262,6 +264,135 @@ export default function configManagerTest() {
                 ConfigManager.offChanged(listener);
                 await ConfigManager.createGroup(GROUP_B);
                 expect(notified).assertEqual(2);
+                done();
+            });
+
+        // -------------------------------------------------------- 族属缓存：只在进程内，不落盘
+
+        it('labels_the_family_from_the_body_it_just_wrote', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 三条写入路径都把正文顺手算进缓存，不删条目——正文就在手上，删了就等于下一次白读一遍盘。
+                // 所以这一段一次 ensureFamilies 都不需要，界面按配置变更刷新完就能直接取值。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('2001:db8::1'));
+                const ids = memberIds(groupA).split(',');
+                expect(ids.length).assertEqual(2);
+                expect(ConfigManager.familyOf(ids[0])).assertEqual('IPv4');
+                expect(ConfigManager.familyOf(ids[1])).assertEqual('IPv6');
+
+                // 改正文之后拿到的就是新值：这正是"不重读也能对"的证据。
+                expect(await ConfigManager.updateConnectionContent(ids[0], connectionRoot('2001:db8::1')))
+                    .assertTrue();
+                expect(ConfigManager.familyOf(ids[0])).assertEqual('IPv6');
+
+                // 批量导入是逐条按写计划里的正文算的（id 从路径反推，不去猜哪条 entry 落到哪个 id）。
+                const entries: IImportedConnection[] = [{ name: 'cm-it-imported', content: connectionRoot('9.9.9.9') }];
+                const summary = await ConfigManager.importConnections(entries, groupA);
+                expect(summary.created).assertEqual(1);
+                const imported = memberIds(groupA).split(',')[2];
+                expect(ConfigManager.familyOf(imported)).assertEqual('IPv4');
+                done();
+            });
+
+        it('reads_each_body_once_and_then_answers_from_the_cache', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 冷缓存靠 reloadConfigurations 造成：磁盘重新成为准，缓存整片清空。
+                // 这里刻意不靠"新写的连接"来测回填，否则分不清是写入路径填的还是读盘填的。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
+                await ConfigManager.addConnectionToGroup('cm-it-domain', groupA, connectionRoot('solo.example'));
+                const ids = memberIds(groupA).split(',');
+                await ConfigManager.reloadConfigurations();
+                // 清空的可观测面就是这一句：原本标得出族属的那条现在没有值了。
+                // （列表上看到的仍然是旧标记，因为行实例上那份还没被丢掉——那是界面自己的事，
+                // 也是"取完值再整片换新"这一句的全部含义；这里只钉缓存。）
+                expect(ConfigManager.familyOf(ids[0]).length).assertEqual(0);
+
+                // ensureFamilies 只负责把取值备好，不回报变化——"哪一行要重画"由界面拿它显示的旧值
+                // 与 familyOf() 比出来。所以这里的断言全是取值结果，不是返回的列表。
+                await ConfigManager.ensureFamilies(ids);
+                expect(ConfigManager.familyOf(ids[0])).assertEqual('IPv4');
+                // 域名节点标不出族属，但同样要被缓存成空串：不缓存就是每次配置变更都重读它的正文。
+                expect(ConfigManager.familyOf(ids[1])).assertEqual('');
+
+                // "不重读"的证据：把已经缓存过的那条的正文改到磁盘上，值不跟着变——缓存不会为同一条
+                // 连接开第二次口（再调一次 ensureFamilies 也一样）。要读到新值只有重载这一条路。
+                await writeTextFile(JSON.stringify(connectionRoot('2001:db8::1')),
+                    configPath(connectionConfigPath(ids[1])));
+                await ConfigManager.ensureFamilies(ids);
+                expect(ConfigManager.familyOf(ids[1])).assertEqual('');
+
+                // 重载之后每一条都按磁盘上的正文重算一遍。
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.familyOf(ids[1]).length).assertEqual(0);
+                await ConfigManager.ensureFamilies(ids);
+                expect(ConfigManager.familyOf(ids[0])).assertEqual('IPv4');
+                expect(ConfigManager.familyOf(ids[1])).assertEqual('IPv6');
+                done();
+            });
+
+        it('caches_an_unreadable_body_as_an_empty_value_and_never_reads_it_again', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 真机上会出现的形状：groups.json 引用了一个不存在、或被人改坏读不出的正文
+                // （第 8 节：写失败只记日志，所以索引完全可能指向一个没有的文件）。这种条目也缓存空串，
+                // 否则它每次配置变更都要重读一遍——而重读出来的还是"读不出"。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
+                const connId = memberIds(groupA).split(',')[0];
+                expect(ConfigManager.familyOf(connId)).assertEqual('IPv4');
+
+                try {
+                    await fs.unlink(configPath(connectionConfigPath(connId)));
+                } catch (error) {
+                    expect().assertFail();
+                }
+                await ConfigManager.reloadConfigurations();
+                await ConfigManager.ensureFamilies([connId]);
+                expect(ConfigManager.familyOf(connId).length).assertEqual(0);
+
+                // 把正文放回磁盘（换一个族属）但不重载：值不变，钉的就是"不再为同一条开第二次口"。
+                await writeTextFile(JSON.stringify(connectionRoot('2001:db8::1')),
+                    configPath(connectionConfigPath(connId)));
+                await ConfigManager.ensureFamilies([connId]);
+                expect(ConfigManager.familyOf(connId)).assertEqual('');
+
+                // 同时它只是缓存，不是"这条永远标不出"：重载之后按磁盘上的正文算出 IPv6。
+                await ConfigManager.reloadConfigurations();
+                await ConfigManager.ensureFamilies([connId]);
+                expect(ConfigManager.familyOf(connId)).assertEqual('IPv6');
+                done();
+            });
+
+        it('follows_the_new_body_when_an_import_reuses_an_existing_connection', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 这条就是那个缺陷在 core 侧的可观测面：订阅更新复用既有 id、把 address 从 IPv4 换成
+                // IPv6，缓存必须跟着新正文走——界面上那一行显示的还是旧的那一族，只能靠取到的新值改它。
+                // 换了 address 时身份那一级必然不中（address 就是身份键的一段），命中走的是名字这一级：
+                // 两条都算"复用同一条连接、正文换了"，缓存要处理的是后者这件事本身。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                await ConfigManager.addConnectionToGroup(NODE_NAME, groupA, connectionRoot('1.2.3.4'));
+                const connId = memberIds(groupA).split(',')[0];
+                expect(ConfigManager.familyOf(connId)).assertEqual('IPv4');
+
+                const entries: IImportedConnection[] = [{ name: NODE_NAME, content: connectionRoot('2001:db8::1') }];
+                const summary = await ConfigManager.importConnections(entries, groupA);
+                expect(summary.updated).assertEqual(1);
+                expect(summary.created).assertEqual(0);
+                // 还是那一个 id（没新开一条），值就是新正文的那一族，一次 ensureFamilies 都不需要。
+                expect(memberIds(groupA)).assertEqual(connId);
+                expect(ConfigManager.familyOf(connId)).assertEqual('IPv6');
+                done();
+            });
+
+        it('drops_the_family_entry_with_the_connection_body', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 正文没了，条目也必须没：留着会把一条已经不存在的连接标在界面上。
+                await ConfigManager.addConnectionToGroup(NODE_NAME, 'default', connectionRoot('1.2.3.4'));
+                const dropped = memberIds('default').split(',')[0];
+                expect(ConfigManager.familyOf(dropped)).assertEqual('IPv4');
+                expect(await ConfigManager.removeConnection(dropped)).assertTrue();
+                expect(ConfigManager.familyOf(dropped)).assertEqual('');
                 done();
             });
 

@@ -140,7 +140,7 @@ interface IEndpointParts {
 }
 
 /**
- * 从正文里读主出站的端点。身份键走这一份，端点键是它的前半段——两处各解一遍就是新的不同源
+ * 从正文里读主出站的端点。身份键和界面上的族属标记都走这一份——两处各解一遍就是新的不同源
  * （ConfigTags 那条规矩在读侧的翻版）。任何一段取不出来就返回 undefined，调用方按
  * "这条说不出端点"处理：宁可什么都不写，也不要猜一个错的。
  */
@@ -209,6 +209,63 @@ export function identityKeyOf(content: ConfigRoot): string {
     const base = endpoint.protocol + '|' + endpoint.address + '|' + endpoint.port;
     const userId = userIdOf(endpoint.settings);
     return userId.length === 0 ? base : base + '|' + userId;
+}
+
+const FAMILY_IPV4 = 'IPv4';
+const FAMILY_IPV6 = 'IPv6';
+const IPV4_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
+const IPV6_PATTERN = /^[0-9a-fA-F.:]+$/;
+
+/** 配置里的 IPv6 常写成 [2001:db8::1]（带端口时更是必须这么写），判族属前先把方括号去掉。 */
+function bareAddress(address: string): string {
+    const trimmed = address.trim();
+    if (trimmed.startsWith('[') && trimmed.endsWith(']')) {
+        return trimmed.substring(1, trimmed.length - 1);
+    }
+    return trimmed;
+}
+
+/**
+ * address 属于哪一族：FAMILY_IPV4 / FAMILY_IPV6 / 空串（域名或读不出的写法）。
+ * 只有字面量 IP 才给族属：域名里出现数字（"1.2.3.4.example"）不算，所以 IPv4 那一支
+ * 还要把每段过一遍 ≤255。这一层判不出"这个域名解析到 v4 还是 v6"，那是 DNS 的事。
+ */
+function addressFamily(address: string): string {
+    const bare = bareAddress(address);
+    if (bare.length === 0) {
+        return '';
+    }
+    const hexGroups = bare.split(':');
+    if (hexGroups.length > 1) {
+        // 真正的 IPv6 字面量至少带两个 ':'（"::1" 也是）；只带一个的更像是把 "1.2.3.4:443"
+        // 整段写进 address 那种手滑，不能算 v6——标不出就留空，留空比贴一个错的族属好。
+        return hexGroups.length >= 3 && IPV6_PATTERN.test(bare) ? FAMILY_IPV6 : '';
+    }
+    if (!IPV4_PATTERN.test(bare)) {
+        return '';
+    }
+    for (const octet of bare.split('.')) {
+        if (Number.parseInt(octet, 10) > 255) {
+            return '';
+        }
+    }
+    return FAMILY_IPV4;
+}
+
+/**
+ * 这条连接在主出站上写的是哪一族地址：FAMILY_IPV4 / FAMILY_IPV6 / 空串（界面上留空）。
+ *
+ * 空串就是"标不出"，两种原因都算：address 是域名或写坏的 IP（那是 DNS 的事，这一层不猜），
+ * 或者正文里连端点都读不出来（缺 outbounds / settings / port）。没有正文（undefined）同样是空串。
+ * 判定完全复用 primaryEndpoint + addressFamily——"端点怎么取"和"什么算字面量 IP"各只有一份，
+ * 在这里再写一遍就是新的不同源。
+ */
+export function endpointFamilyOf(content: ConfigRoot | undefined): string {
+    if (content === undefined) {
+        return '';
+    }
+    const endpoint = primaryEndpoint(content);
+    return endpoint === undefined ? '' : addressFamily(endpoint.address);
 }
 
 /**

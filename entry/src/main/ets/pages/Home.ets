@@ -60,6 +60,8 @@ export struct Home {
     /**
      * 派生视图的实例按 id 复用（见 refreshGroupRows）。列表的键值就是分组 id 和连接 id，
      * 实例身份必须稳定，内容变化才可能通过 components/HomeCommon.ets 里的 @Trace 属性传下去。
+     * 族属标记不走这条路：它在行实例上是 readonly，那一行显示的值与 ConfigManager.familyOf 不一致时
+     * 就把那一条从缓存里丢掉换新实例（见 refreshFamilies）。
      */
     private groupRowCache: Map<string, HomeGroupRow> = new Map();
     private connectionRowCache: Map<string, HomeConnectionRow> = new Map();
@@ -67,6 +69,10 @@ export struct Home {
     @Local private editDraft: HomeEditDraft = new HomeEditDraft();
     private configListener: ConfigChangeListener = (): void => {
         this.refreshGroupRows();
+        // 刚才那次改动可能改过连接正文（导入、编辑地址、删连接、移动分组），族属要跟着重算。
+        // 这一步不放在 refreshGroupRows 里：搜索框每个按键都会重算派生视图，那种改动不影响族属，
+        // 每次按键都去问一遍 core 就是白付一次调用。
+        void this.refreshFamilies();
     };
 
     async aboutToAppear() {
@@ -93,6 +99,58 @@ export struct Home {
         });
 
         ConfigManager.onChanged(this.configListener);
+        // 先把族属取到手，再建第一版列表：那一行标记要读连接正文才知道，而已经建好的行不会重新
+        // 求值它的参数（见 components/HomeCommon.ets 里 HomeConnectionRow.family 的说明），
+        // 所以"先建单行、到了再整片重建"就是启动时那次跳变。
+        // 代价和原来的同名提示不一样了：那时是"组里没重名就一次 I/O 都不花"，现在冷启动要对
+        // 每条连接各读一次正文（只有 core 那份缓存是冷的时候；填上之后就只是查表）。
+        await this.refreshFamilies();
+        this.refreshGroupRows();
+    }
+
+    /**
+     * 重算所有连接的族属标记。要问的 id 是从 allGroups 全量收集的，**不**按搜索关键字过滤：
+     * 过滤只影响显示，不该决定这条连接要不要取值——否则清掉关键字时又是满屏的读盘。
+     * `ensureFamilies` 只保证把 core 那份进程内缓存取到最新（返回 void），它不参与"哪些行要重画"。
+     */
+    private async refreshFamilies(): Promise<void> {
+        const ids: string[] = [];
+        const requested: Set<string> = new Set<string>();
+        for (const group of Array.from(ConfigManager.allGroups.values())) {
+            for (const connId of group.connections) {
+                // 一条连接可以被几个组同时引用，行实例也只有一份：问一次就够了。
+                if (requested.has(connId)) {
+                    continue;
+                }
+                requested.add(connId);
+                ids.push(connId);
+            }
+        }
+        try {
+            await ConfigManager.ensureFamilies(ids);
+        } catch (error) {
+            Logger.Error(TAG, `failed to work out the connection families: ${JSON.stringify(error)}`);
+            return;
+        }
+        // 失效判定只能拿"行实例上正在显示的值"和 core 的当前值比，不能靠 core 回报的差分：
+        // 它那三条写正文的路径会在 notifyChanged() **之前**就把缓存更新到新值，core 看不见
+        // "界面上还是旧值"——照着它的差分走，编辑地址（1.2.3.4 → 2001:db8::1）、订阅按身份复用
+        // 同一个 id 换 IP 这两条最常见的路就一条都重画不了。冷启动填值、写正文、还原现在共用这一个判定。
+        // 族属在行实例上是 readonly：要让这一行换值只能把它换成新实例 + 换键值（实测已经建好的行不会
+        // 重新求值它传给 HdsListItem 的参数对象，见 AGENTS.md §8）。
+        let stale = 0;
+        for (const connId of Array.from(this.connectionRowCache.keys())) {
+            const row = this.connectionRowCache.get(connId);
+            if (row !== undefined && row.family !== ConfigManager.familyOf(connId)) {
+                this.connectionRowCache.delete(connId);
+                stale++;
+            }
+        }
+        // 第一版列表还没建（aboutToAppear 里先取后建）时行缓存是空的，把 core 的缓存填上就够了。
+        if (stale === 0) {
+            return;
+        }
+        // 取族属只在配置变更和启动时发生，这里再走一遍派生视图不会把自己再触发一次。
         this.refreshGroupRows();
     }
 
@@ -158,11 +216,15 @@ export struct Home {
         const existing = this.connectionRowCache.get(connection.id);
         if (existing !== undefined) {
             // 还原备份之后同一个 id 对应的是新的 Connection 实例；移动分组会换归属。
+            // 族属不在这里更新：它是 readonly，显示值和 core 当前值不一致时那一行已经被丢掉了
+            // （refreshFamilies 的比对），走到这里只会拿到刚造出来的新实例。
             existing.connection = connection;
             existing.groupId = groupId;
             return existing;
         }
-        const created = new HomeConnectionRow(connection, groupId);
+        // familyOf 只查 core 的进程内缓存，不读盘；缓存还没填的连接先按空串画，
+        // 等 refreshFamilies 取到值、比对出这一行旧了再换新实例补上。
+        const created = new HomeConnectionRow(connection, groupId, ConfigManager.familyOf(connection.id));
         this.connectionRowCache.set(connection.id, created);
         return created;
     }
@@ -450,7 +512,6 @@ export struct Home {
             },
         })
     }
-
     @Builder
     addSomethingButton() {
         Button({ type: ButtonType.Circle }) {
@@ -500,6 +561,7 @@ export struct Home {
                                     .each((connectionItem: RepeatItem<HomeConnectionRow>) => {
                                         HomeConnectionListItem({
                                             row: connectionItem.item,
+                                            endpointFamily: connectionItem.item.family,
                                             isSelected: this.selectedConnection === connectionItem.item.connection.id,
                                             onRowOpen: (connectionId: string): void => {
                                                 this.showDetail(connectionId);
@@ -512,7 +574,11 @@ export struct Home {
                                             },
                                         })
                                     })
-                                    .key((item: HomeConnectionRow): string => item.connId)
+                                    .key((row: HomeConnectionRow): string =>
+                                        // connId 之外带上这一行的族属：族属要读正文才知道，比这一项建好时
+                                        // 晚到，而已建好的行不会重新求值它传给 HdsListItem 的参数对象。
+                                        // 换新实例 + 换键值才会重画，所以那个值进了键值。
+                                        `${row.connId}|${row.family}`)
                             }
                         })
                         .key((item: HomeGroupRow): string => item.id)

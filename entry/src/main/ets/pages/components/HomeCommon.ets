@@ -35,6 +35,8 @@ export const HOME_MENU_OPTIONS: MenuOptions = {
  * 键值相同的情况下，数据变了页面也不刷新。而分组 id 和连接 id 在还原备份、改名、
  * 移动分组前后都是同一个值，所以"重新推导并换掉整个数组"这条路反映不了内容变化，
  * 只能把可观测性挂在属性上：Home 按 id 复用实例，这里用 @Trace 驱动更新。
+ * 例外是连接行的族属标记：那种"晚到的值"靠 @Trace 反映不出来，只能换新实例 + 换键值，
+ * 所以它是 readonly（见下面的 family 与 Home.refreshFamilies）。
  */
 @ObservedV2
 export class HomeConnectionRow {
@@ -42,18 +44,38 @@ export class HomeConnectionRow {
      * 列表的键值用它，不用 connection.id：后者穿过一个可变的 @Trace 属性，
      * 而键值要的是"这个实例代表哪条连接"这种一次定下就不变的事实
      * （缓存本来就按 id 复用实例，见 Home.takeConnectionRow）。
+     * **例外**：连接行的键值后面还接了这一行的族属标记（Home 里内层 Repeat 的 .key）。
+     * 族属要读 connections/<id>.json 的正文才知道，比这一项建好时晚到，而已经建好的行不会重新求值
+     * 它传给 HdsListItem 的参数对象——换这一行的实例 + 换键值才会重画，所以那个值进了键值
+     * （见下面的 family）。组的键值不放这种东西。
      */
     readonly connId: string;
     /**
+     * 这一行的地址族属标记：'IPv4' / 'IPv6'，空串 = 不显示。文字由 core 给出
+     * （`ConfigManager.familyOf`），页面不再拼、也不再判断"有没有重名"。
+     * **为什么是 readonly 而不是 @Trace**：AGENTS.md §8 实测过——已经建好的行不会重新求值它传给
+     * `HdsListItem` 的参数对象（挂 @Trace、换 `Repeat` 键值、宿主 @Local→@Param 三条路都不会让
+     * 那一行的 build 再跑），所以族属变了只能换新实例 + 换键值：Home.refreshFamilies 把"这一行显示的
+     * 值 ≠ ConfigManager.familyOf 的当前值"的那几条从行缓存里丢掉，再走一遍派生视图。在这里加 @Trace
+     * 只是多一个不起作用的装饰。
+     * 构造时读的是当时的缓存值（`ConfigManager.familyOf` 同步、不读盘）：缓存还没填的连接先按空串画，
+     * 等 `ensureFamilies` 把值取到、下一轮比对出这一行旧了再换新实例补上——所以取族属的时机与画行
+     * 分开是可接受的。**判定不能挪到 core 那边**：core 写正文时会在通知之前先更新它自己的缓存，
+     * 它不知道界面上显示的是什么（见 Home.refreshFamilies）。
+     */
+    readonly family: string;
+    /**
      * 还原备份会让同名同 id 的连接换成新实例，所以这一层也要 @Trace；
-     * 不换实例的改名由 Connection 自己的 @Trace name 覆盖。
+     * 不换实例的改名由 Connection 自己的 @Trace name 覆盖——**这条没单独验证过**：同名提示那条
+     * 实测到的恰恰是"已经建好的行不重求值它的参数"（见 AGENTS.md §8）。要改这条先验证改名。
      */
     @Trace connection: Connection;
     /** 只在事件回调里读（打开编辑表单时取归属），不进 build，因此不需要被观测。 */
     groupId: string;
 
-    constructor(connection: Connection, groupId: string) {
+    constructor(connection: Connection, groupId: string, family: string) {
         this.connId = connection.id;
+        this.family = family;
         this.connection = connection;
         this.groupId = groupId;
     }
@@ -75,3 +97,4 @@ export interface HomeGroupOption {
     id: string;
     name: string;
 }
+
