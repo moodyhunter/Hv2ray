@@ -9,8 +9,9 @@
  * 注意"纯"这里指用例不用准备设备状态；Logger 仍然在用（ISerializable 的日志保持原样），
  * hilog 在测试进程里本来就能跑。
  *
- * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、导入时"名字优先、端点其次"
- * 的匹配、以及"改一个连接不许把索引写 N 遍"。id 用确定序列，否则新建连接的 id 没法断言。
+ * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、导入时"身份优先、名字其次"
+ * 的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
+ * id 用确定序列，否则新建连接的 id 没法断言。
  */
 
 import { describe, expect, it, TestType } from '@ohos/hypium';
@@ -20,6 +21,7 @@ import {
     ConfigIdGenerator,
     ConfigModel,
     endpointKeyOf,
+    identityKeyOf,
     IConfigChanges,
     IGroupPlan,
     IImportPlan,
@@ -42,6 +44,13 @@ function makeIdSequence(): ConfigIdGenerator {
 function rootOf(protocol: string, address: string, port: number): ConfigRoot {
     return JSON.parse('{"inbounds":[],"outbounds":[{"tag":"outbound","protocol":"' + protocol
         + '","settings":{"address":"' + address + '","port":' + port + ',"uuid":"u"}}],"router":{"rule":[]}}') as ConfigRoot;
+}
+
+/** 同一台服务器上两个不同 uuid 的账号：端点相同，只有用户身份不同。 */
+function rootWithUser(protocol: string, address: string, port: number, user: string): ConfigRoot {
+    return JSON.parse('{"inbounds":[],"outbounds":[{"tag":"outbound","protocol":"' + protocol
+        + '","settings":{"address":"' + address + '","port":' + port + ',"uuid":"' + user
+        + '"}}],"router":{"rule":[]}}') as ConfigRoot;
 }
 
 function entryOf(name: string, protocol: string, address: string, port: number): IImportedConnection {
@@ -75,6 +84,12 @@ function writeWith(changes: IConfigChanges, path: string): string | undefined {
 function memberIds(model: ConfigModel, groupId: string): string {
     const group: IGroup | undefined = model.getGroup(groupId);
     return group === undefined ? '' : group.connections.join(',');
+}
+
+/** 某个连接在这次写计划里的正文；没有就返回空串，断言写成 includes 更好读。 */
+function connectionText(changes: IConfigChanges, connId: string): string {
+    const text = writeWith(changes, connectionConfigPath(connId));
+    return text === undefined ? '' : text;
 }
 
 export default function configModelTest() {
@@ -150,6 +165,31 @@ export default function configModelTest() {
             expect(rendered.content.startsWith('{\n  "privateKey": "k",')).assertTrue();
         });
 
+        it('keeps_the_defaults_when_a_settings_value_has_the_wrong_type', TestType.FUNCTION, (): void => {
+            // settings.json 是人也能改的文件。类型不对的字段保持原值而不是写成 undefined：
+            // 那会顺着 IWgParams 流进 Generation，变成在 undefined 上取 .length 这种运行期错误。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined, '{ "privateKey": 7, "peerPublicKey": null,'
+                + ' "peerEndpoint": true, "localIp": [], "mtu": "1420", "keepaliveInterval": null }');
+            expect(model.wireGuard.privateKey).assertEqual('');
+            expect(model.wireGuard.peerPublicKey).assertEqual('');
+            expect(model.wireGuard.peerEndpoint).assertEqual('');
+            expect(model.wireGuard.localIp).assertEqual('');
+            expect(model.wireGuard.mtu).assertEqual(1420);
+            expect(model.wireGuard.keepaliveInterval).assertEqual(25);
+        });
+
+        it('drops_the_whole_settings_file_when_a_list_is_not_a_list', TestType.FUNCTION, (): void => {
+            // routes 不是数组时，doFill 里那条 for..of 会抛；parseRecordText 把它当"这份正文读不出"，
+            // 于是整份都不生效而不是留下半份（privateKey 也没进来）。这个语义要钉住：
+            // 配置读盘只有"全有"和"全无"两种结果，没有中间态。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined, '{ "privateKey": "k", "routes": 7 }');
+            expect(model.wireGuard.privateKey).assertEqual('');
+            expect(model.wireGuard.routes.length).assertEqual(0);
+            expect(model.wireGuard.mtu).assertEqual(1420);
+        });
+
         // ------------------------------------------------------------ 默认组与建组
 
         it('seeds_default_and_subscription_groups_only_once', TestType.FUNCTION, (): void => {
@@ -178,7 +218,9 @@ export default function configModelTest() {
 
         // ------------------------------------------------------------ 批量导入的匹配
 
-        it('prefers_the_name_match_over_the_endpoint_match', TestType.FUNCTION, (): void => {
+        it('reuses_a_same_named_connection_when_no_identity_hits', TestType.FUNCTION, (): void => {
+            // 身份这一级没命中（这里连正文都没给），名字这一级必须还认得出：换 IP、甚至换协议
+            // 都还是同一条连接，历史不丢。
             const model = seededModel();
             model.planAddConnection('subscription', 'node-a', rootOf('vmess', 'a.example', 443));
 
@@ -273,6 +315,120 @@ export default function configModelTest() {
                 { name: 'y', content: noAddress }
             ], emptyContents());
             expect(plan.summary.created).assertEqual(2);
+        });
+
+        it('builds_the_identity_key_from_the_endpoint_plus_the_user_id', TestType.FUNCTION, (): void => {
+            // 认同连接看的是身份键：光有端点分不出同一台服务器上的两个账号。
+            expect(identityKeyOf(rootWithUser('vmess', 's.example', 443, 'u1')))
+                .assertEqual('vmess|s.example|443|u1');
+            const ss = JSON.parse('{"outbounds":[{"protocol":"shadowsocks","settings":{"address":"h","port":1,'
+                + '"password":"pw"}}]}') as ConfigRoot;
+            expect(identityKeyOf(ss)).assertEqual('shadowsocks|h|1|pw');
+            // 没有用户身份的协议（socks/http）退回纯端点键；端点取不出来仍然是空串
+            const socks = JSON.parse('{"outbounds":[{"protocol":"socks","settings":{"address":"h","port":1}}]}') as ConfigRoot;
+            expect(endpointKeyOf(socks)).assertEqual('socks|h|1');
+            expect(identityKeyOf(socks)).assertEqual('socks|h|1');
+            expect(identityKeyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
+        });
+
+        it('keeps_same_named_nodes_with_different_addresses_apart', TestType.FUNCTION, (): void => {
+            // 线上真实形状：机场把同一个名字发两条，一条 address 是 IPv4、一条是 IPv6。
+            // 名字先命中就会让第二条覆盖第一条——用户看到的是"两条都变成了同一个地址"。
+            const model = seededModel();
+            const entries: IImportedConnection[] = [
+                entryOf('node-a', 'vmess', '1.2.3.4', 443),
+                entryOf('node-a', 'vmess', '2001:db8::1', 443)
+            ];
+            const plan = model.planImport('subscription', entries, emptyContents());
+            expect(plan.summary.created).assertEqual(2);
+            expect(plan.summary.updated).assertEqual(0);
+            expect(memberIds(model, 'subscription')).assertEqual('c1,c2');
+            expect(connectionText(plan.changes, 'c1').includes('"address": "1.2.3.4"')).assertTrue();
+            expect(connectionText(plan.changes, 'c2').includes('"address": "2001:db8::1"')).assertTrue();
+        });
+
+        it('does_not_churn_the_same_named_nodes_on_the_next_import', TestType.FUNCTION, (): void => {
+            // 第二次更新：两条的正文都在 planned 里，各自按身份命中自己——不换 id、不再开新的。
+            // 顺序颠倒也要一样，命中不能由 groups.json 里的排列决定。
+            const model = seededModel();
+            const entries: IImportedConnection[] = [
+                entryOf('node-a', 'vmess', '1.2.3.4', 443),
+                entryOf('node-a', 'vmess', '2001:db8::1', 443)
+            ];
+            expect(model.planImport('subscription', entries, emptyContents()).summary.created)
+                .assertEqual(2);
+
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootOf('vmess', '1.2.3.4', 443));
+            contents.set('c2', rootOf('vmess', '2001:db8::1', 443));
+
+            const same = model.planImport('subscription', entries, contents);
+            expect(same.summary.created).assertEqual(0);
+            expect(same.summary.updated).assertEqual(2);
+            const flipped = model.planImport('subscription', [entries[1], entries[0]], contents);
+            expect(flipped.summary.created).assertEqual(0);
+            expect(flipped.summary.updated).assertEqual(2);
+            expect(model.allConnections.size).assertEqual(2);
+            expect(memberIds(model, 'subscription')).assertEqual('c1,c2');
+            expect(connectionText(flipped.changes, 'c1').includes('"address": "1.2.3.4"')).assertTrue();
+            expect(connectionText(flipped.changes, 'c2').includes('"address": "2001:db8::1"')).assertTrue();
+        });
+
+        it('keeps_each_connection_on_its_own_node_whatever_the_entry_order_is', TestType.FUNCTION, (): void => {
+            // 被这个 bug 压成一条的旧数据：组里只有 c1(IPv4)，这次订阅里有同名两条。
+            // 身份匹配要先在整批上定下来，再来轮到名字——否则先到的 IPv6 会按名字把 c1 抢走，
+            // IPv4 只能开新 id，历史挂错节点。
+            const model = seededModel();
+            model.planAddConnection('subscription', 'node-a', rootOf('vmess', '1.2.3.4', 443));
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootOf('vmess', '1.2.3.4', 443));
+
+            const plan = model.planImport('subscription',
+                [entryOf('node-a', 'vmess', '2001:db8::1', 443), entryOf('node-a', 'vmess', '1.2.3.4', 443)],
+                contents);
+            expect(plan.summary.created).assertEqual(1);
+            expect(plan.summary.updated).assertEqual(1);
+            expect(memberIds(model, 'subscription')).assertEqual('c1,c2');
+            expect(connectionText(plan.changes, 'c1').includes('"address": "1.2.3.4"')).assertTrue();
+            expect(connectionText(plan.changes, 'c2').includes('"address": "2001:db8::1"')).assertTrue();
+        });
+
+        it('tells_two_accounts_on_the_same_server_apart_by_uuid', TestType.FUNCTION, (): void => {
+            // 端点相同、只有 uuid 不同：这是两个账号，不是同一条节点换了名字。
+            const model = seededModel();
+            const plan = model.planImport('subscription', [
+                { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') },
+                { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-two') }
+            ], emptyContents());
+            expect(plan.summary.created).assertEqual(2);
+            expect(connectionText(plan.changes, 'c1').includes('uuid-one')).assertTrue();
+            expect(connectionText(plan.changes, 'c2').includes('uuid-two')).assertTrue();
+
+            // 同一条链接出现两次仍然只算一条：名字与身份都一样时没有"两条"这回事。
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootWithUser('vmess', 's.example', 443, 'uuid-one'));
+            const repeated = model.planImport('subscription', [
+                { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') },
+                { name: 'node-a', content: rootWithUser('vmess', 's.example', 443, 'uuid-one') }
+            ], contents);
+            expect(repeated.summary.created).assertEqual(0);
+            expect(repeated.summary.updated).assertEqual(2);
+            expect(model.allConnections.size).assertEqual(2);
+        });
+
+        it('still_reuses_a_same_named_connection_when_only_its_address_changed', TestType.FUNCTION, (): void => {
+            // 名字这一级不能丢：节点换 IP 时保留同一条连接的历史，这才是"更新订阅"而不是"重建列表"。
+            const model = seededModel();
+            model.planAddConnection('subscription', 'node-a', rootOf('vmess', 'old.example', 443));
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootOf('vmess', 'old.example', 443));
+
+            const plan = model.planImport('subscription', [entryOf('node-a', 'vmess', 'new.example', 443)],
+                contents);
+            expect(plan.summary.created).assertEqual(0);
+            expect(plan.summary.updated).assertEqual(1);
+            expect(model.allConnections.size).assertEqual(1);
+            expect(connectionText(plan.changes, 'c1').includes('"address": "new.example"')).assertTrue();
         });
 
         // ------------------------------------------------------------ 索引不变量

@@ -23,6 +23,7 @@ import { ISerializable } from '../common/ISerializable';
 import { Ctor, extendsBase } from '../common/SerializableTypes';
 import { connectionConfigPath, GROUPS_FILE, IBackupFileEntry, SETTINGS_FILE } from '../backup/BackupModel';
 import { ConfigRoot } from './Config';
+import { JsonObject } from './ConfigDefs';
 import { IGroup, IImportedConnection, IImportSummary } from './ConfigRecords';
 import { Connection } from './Connection';
 import { WireGuardSettings } from './WgSettings';
@@ -130,26 +131,95 @@ export function renderRecordText(value: Object): string {
     return JSON.stringify(value, undefined, 2);
 }
 
+/** 主出站里那一段可用端点：协议、address、端口（原样转成串），连带 settings 本身。 */
+interface IEndpointParts {
+    protocol: string;
+    address: string;
+    port: string;
+    settings: JsonObject;
+}
+
 /**
- * 认同一条连接用的端点键：(协议, 地址, 端口)。取不出可用字段时返回空串，空串不参与匹配——
- * 否则两条都缺 address 的连接会被认成同一条。
+ * 从正文里读主出站的端点。身份键走这一份，端点键是它的前半段——两处各解一遍就是新的不同源
+ * （ConfigTags 那条规矩在读侧的翻版）。任何一段取不出来就返回 undefined，调用方按
+ * "这条说不出端点"处理：宁可什么都不写，也不要猜一个错的。
  */
-export function endpointKeyOf(content: ConfigRoot): string {
+function primaryEndpoint(content: ConfigRoot): IEndpointParts | undefined {
     const outbounds = content.outbounds;
     if (outbounds === undefined || outbounds.length === 0) {
-        return '';
+        return undefined;
     }
     const outbound = outbounds[0];
+    const protocol = outbound.protocol;
     const settings = outbound.settings;
-    if (outbound.protocol === undefined || settings === undefined) {
-        return '';
+    if (protocol === undefined || settings === undefined) {
+        return undefined;
     }
     const address = settings['address'];
     const port = settings['port'];
     if (typeof address !== 'string' || address.length === 0 || port === undefined) {
+        return undefined;
+    }
+    return { protocol: protocol, address: address, port: port.toString(), settings: settings };
+}
+
+/**
+ * 端点键：(协议, 地址, 端口)。它是下面 identityKeyOf 的前半段——导入匹配走的是那一个，这里只是
+ * 被它复用；单独导出是因为"正文的形状对不对"看这三段就够（订阅侧的用例按它钉）。
+ * 取不出可用字段时返回空串，空串不参与匹配——否则两条都缺 address 的连接会被认成同一条。
+ */
+export function endpointKeyOf(content: ConfigRoot): string {
+    const endpoint = primaryEndpoint(content);
+    if (endpoint === undefined) {
         return '';
     }
-    return outbound.protocol + '|' + address + '|' + port.toString();
+    return endpoint.protocol + '|' + endpoint.address + '|' + endpoint.port;
+}
+
+/**
+ * 出站 settings 里的用户身份，只认本仓 sharelink 解析器写出来的两个字段：vmess/vless 是 uuid，
+ * shadowsocks/SSD 是 password。别的形状（内核标准的 logins/vnext）这里不猜：取不到就退回纯端点键，
+ * 最差是分不出"端点相同、只有用户身份看不出差别"的两条，而那两条在配置里本来就等价。
+ */
+function userIdOf(settings: JsonObject): string {
+    const uuid = settings['uuid'];
+    if (typeof uuid === 'string' && uuid.length > 0) {
+        return uuid;
+    }
+    const password = settings['password'];
+    if (typeof password === 'string' && password.length > 0) {
+        return password;
+    }
+    return '';
+}
+
+/**
+ * 认同一条连接用的完整身份键：端点 +（取得到时）用户身份。
+ *
+ * 只有端点不够。同一个机场经常把两条节点用**同一个名字**发出来，一条解析到 IPv4、一条解析到
+ * IPv6；也可能是同一台服务器上两个只差 uuid 的账号。名字相同而端点/用户身份不同就是两条节点，
+ * 谁都不能覆盖另一条。端点取不出来时仍然返回空串（不参与匹配），没有用户身份的协议（socks/http）
+ * 就退回纯端点键。
+ */
+export function identityKeyOf(content: ConfigRoot): string {
+    const endpoint = primaryEndpoint(content);
+    if (endpoint === undefined) {
+        return '';
+    }
+    const base = endpoint.protocol + '|' + endpoint.address + '|' + endpoint.port;
+    const userId = userIdOf(endpoint.settings);
+    return userId.length === 0 ? base : base + '|' + userId;
+}
+
+/**
+ * 批量导入里"按名字命中"能不能复用这条连接。它还没被本批占用就行；已经被占用时，只有两边的身份
+ * 都说得出且不同才拒绝——身份取不出来就没有证据说明它们是两条节点，保持原来的"同名即同一条"。
+ */
+function allowsNameReuse(claimedKey: string | undefined, probeKey: string): boolean {
+    if (claimedKey === undefined) {
+        return true;
+    }
+    return claimedKey.length === 0 || probeKey.length === 0 || claimedKey === probeKey;
 }
 
 @ObservedV2
@@ -321,8 +391,10 @@ export class ConfigModel {
     /**
      * 批量导入（订阅、机场包）的判断。两件事是逐条调用 addConnectionToGroup 做不到的：
      *   1. 只写一次 groups.json——否则 N 条连接会把同一个文件重写 N 次；
-     *   2. 复用已有连接——先按名字命中，名字没中但 (协议, 地址, 端口) 命中就更新内容并改名。
-     *      对照 Qv2ray 更新订阅的策略：节点改名或换 IP 都不该丢掉这条连接的历史。
+     *   2. 复用已有连接——身份键（协议 / 地址 / 端口 + 用户身份）相同就是同一条，先把它定下来；
+     *      身份没中但名字相同也复用（节点换 IP、换 uuid 时不丢历史）。名字这一级是**本批一次性**的：
+     *      同一个名字已经被一条身份不同的正文占用过就不再抢，所以订阅里同名的 IPv4/IPv6 两条会留下
+     *      两条连接。对照 Qv2ray 更新订阅的策略：节点改名或换 IP 都不该丢掉这条连接的历史。
      *
      * existingContents 是调用方**一次性**读出的该组连接正文（读不到的就不要放进来）。原先这里是
      * 逐条 candidate 逐个 loadConnectionFromFile，N 条订阅最坏 O(N²) 次打开文件；而且新建连接的
@@ -344,21 +416,43 @@ export class ConfigModel {
             planned.set(connId, content);
         });
 
-        const writes: IBackupFileEntry[] = [];
+        // 第一趟只做身份认同，并且不改任何状态：这样"哪条连接被更强的证据占用"是先定下来的。
+        // 单趟贪婪会有序列依赖——先按名字命中的一条会把正文写进 planned，后面那条本来能按身份
+        // 精确命中的节点就只能开新 id，历史挂错了节点。
+        const claimed = new Map<string, string>();
+        const probeKeys: string[] = [];
+        const byIdentity: (Connection | undefined)[] = [];
         for (const entry of entries) {
-            const existing = this.findConnectionByName(group, entry.name)
-                ?? this.findConnectionByEndpoint(group, entry.content, planned);
+            const probeKey = identityKeyOf(entry.content);
+            const target = this.findByIdentity(group, probeKey, planned);
+            probeKeys.push(probeKey);
+            byIdentity.push(target);
+            if (target !== undefined && !claimed.has(target.id)) {
+                claimed.set(target.id, probeKey);
+            }
+        }
+
+        const writes: IBackupFileEntry[] = [];
+        for (let index = 0; index < entries.length; index++) {
+            const entry = entries[index];
+            const probeKey = probeKeys[index];
+            // 身份 → 名字 → 本批刚建出来的同身份（正文里重复出现的同一条链接）
+            const existing = byIdentity[index]
+                ?? this.findByName(group, entry.name, probeKey, claimed)
+                ?? this.findByIdentity(group, probeKey, planned);
             if (existing !== undefined) {
                 // 订阅里节点会改名，也常换 IP；两种情况都保留同一条连接
                 existing.name = entry.name;
                 writes.push(this.renderConnectionRecord(existing.id, entry.content));
                 planned.set(existing.id, entry.content);
+                claimed.set(existing.id, probeKey);
                 summary.updated += 1;
                 continue;
             }
             const conn = this.insertConnection(group, entry.name);
             writes.push(this.renderConnectionRecord(conn.id, entry.content));
             planned.set(conn.id, entry.content);
+            claimed.set(conn.id, probeKey);
             summary.created += 1;
         }
 
@@ -443,27 +537,13 @@ export class ConfigModel {
         return conn;
     }
 
-    private findConnectionByName(group: IGroup, name: string): Connection | undefined {
-        const trimmed = name.trim();
-        if (trimmed.length === 0) {
-            return undefined;
-        }
-        for (const connId of group.connections) {
-            const conn = this.connections.get(connId);
-            if (conn !== undefined && conn.name === trimmed) {
-                return conn;
-            }
-        }
-        return undefined;
-    }
-
     /**
-     * 按 (协议, 地址, 端口) 认同一条连接。要看每条连接的配置，所以只在按名字没命中时才做，
-     * 并且只扫本组的连接——一个订阅组通常就是几十个节点，代价可控。
+     * 按身份键认同一条连接（协议 / 地址 / 端口 + 用户身份）：订阅里节点改名，或者同一条链接在
+     * 正文里出现两次。身份取不出来（空串）就不参与——否则两条都缺 address 的会被认成同一条。
+     * 要读每条连接的正文，所以只扫本组——一个订阅组通常就是几十个节点，代价可控。
      */
-    private findConnectionByEndpoint(group: IGroup, probe: ConfigRoot,
+    private findByIdentity(group: IGroup, probeKey: string,
         planned: Map<string, ConfigRoot>): Connection | undefined {
-        const probeKey = endpointKeyOf(probe);
         if (probeKey.length === 0) {
             return undefined;
         }
@@ -473,7 +553,27 @@ export class ConfigModel {
                 continue;
             }
             const content = planned.get(connId);
-            if (content !== undefined && endpointKeyOf(content) === probeKey) {
+            if (content !== undefined && identityKeyOf(content) === probeKey) {
+                return conn;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * 只有名字相同：节点换 IP、换 uuid 时保留同一条连接的历史。但这个名字命中如果在本批已经被
+     * 一条身份不同的正文占用过就不再复用——机场用同一个名字发 IPv4/IPv6 两条节点时，两条都要留下，
+     * 谁也不能把另一条覆盖掉。
+     */
+    private findByName(group: IGroup, entryName: string, probeKey: string,
+        claimed: Map<string, string>): Connection | undefined {
+        const name = entryName.trim();
+        if (name.length === 0) {
+            return undefined;
+        }
+        for (const connId of group.connections) {
+            const conn = this.connections.get(connId);
+            if (conn !== undefined && conn.name === name && allowsNameReuse(claimed.get(connId), probeKey)) {
                 return conn;
             }
         }
