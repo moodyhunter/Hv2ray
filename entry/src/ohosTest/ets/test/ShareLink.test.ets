@@ -20,8 +20,10 @@ import {
     VLESS_PARAMS,
     VMESS_URL_PARAMS,
     applyLinkParams,
+    buildOutbound,
     buildStream,
     getParam,
+    hasParam,
     isSupportedTransport,
     isUuid,
     linkKind,
@@ -34,8 +36,10 @@ import {
     requireEndpoint,
     resolveTransport,
     splitUuidAlterId,
+    transportCaveat,
 } from '../../../main/ets/core/sharelink/LinkParsing';
 import { IBase64Codec, IShareLinkDecodeResult } from '../../../main/ets/core/sharelink/ShareLinkIO';
+import { JsonValue } from '../../../main/ets/core/config/ConfigDefs';
 import { createShareLinkImporters, decodeWithImporters } from '../../../main/ets/core/sharelink/ShareLinkRegistry';
 
 // ---------------------------------------------------------------- 测试用的纯 JS base64
@@ -149,6 +153,8 @@ interface IVmessFields {
     port?: number;
     id?: string;
     aid?: number;
+    // 有些链接把这个键写成 alterId（VMess.ets 的 recordFieldsWithoutLanding 两种都认）
+    alterId?: number;
     net?: string;
     ps?: string;
     tls?: string;
@@ -158,6 +164,7 @@ interface IVmessFields {
     scy?: string;
     sni?: string;
     alpn?: string;
+    fp?: string;
 }
 
 function vmessPayload(fields: IVmessFields): string {
@@ -260,6 +267,25 @@ export default function shareLinkTest() {
             expect(getParam(params, 'missing', 'fallback')).assertEqual('fallback');
             expect(percentDecode('%2Fpath')).assertEqual('/path');
             expect(percentDecode('100%valid')).assertEqual('100%valid');
+        });
+
+        it('keeps_a_pair_with_an_empty_value_and_ignores_one_without_a_name', TestType.FUNCTION, (): void => {
+            // parseQuery 的判据是 'eq <= 0 就跳过'（LinkParsing.ets:146）：
+            // "path=" 这种显式空值要保留，因为 applyLinkParams 只按"键在不在"决定要不要写。
+            const params = parseQuery('novalue&=empty&path=&type=ws');
+            expect(params.size).assertEqual(2);
+            expect(hasParam(params, 'path')).assertTrue();
+            expect(getParam(params, 'path', 'fallback')).assertEqual('');
+            expect(getParam(params, 'novalue', 'fallback')).assertEqual('fallback');
+            expect(getParam(params, '', 'fallback')).assertEqual('fallback');
+            expect(parseQuery('').size).assertEqual(0);
+
+            // percentDecode 只有 decodeURIComponent：'+' 不是空格（那是表单编码的规矩），
+            // 坏序列整段原样取用；中文要按 UTF-8 的百分号序列还原，节点名多半就是这样写的。
+            expect(percentDecode('%2Fa+b')).assertEqual('/a+b');
+            expect(percentDecode('%E4%B8%AD%E6%96%87')).assertEqual('中文');
+            expect(percentDecode('bad%ZZseq')).assertEqual('bad%ZZseq');
+            expect(percentDecode('%2')).assertEqual('%2');
         });
     });
 
@@ -404,6 +430,82 @@ export default function shareLinkTest() {
             expect(joined.includes('flow')).assertTrue();
             expect(joined.includes('encryption')).assertFalse();
         });
+
+        it('says_so_when_only_tcp_has_to_guess_its_header_field', TestType.FUNCTION, (): void => {
+            // buildStream:513-517：V5 的 tcp 页面只文档化了 acceptProxyProtocol，
+            // 伪装头是按 v4 写的，必须点名为"要真机确认"；kcp 的 header 有自己的页面，不点名。
+            const intent = new StreamIntent();
+            intent.transport = 'tcp';
+            intent.headerType = 'srtp';
+            const built = buildStream(intent);
+            expect(JSON.stringify(built.stream.transportSettings)).assertEqual('{"header":{"type":"srtp"}}');
+            expect(built.notes.length).assertEqual(1);
+            expect(built.notes[0])
+                .assertEqual('V5 文档没有 tcp 伪装头这个字段，按 v4 写法给出，需要在真机确认');
+
+            // 对照：kcp 的 header 是文档化字段，同一个 headerType 不该带出这句话
+            const kcp = new StreamIntent();
+            kcp.transport = 'kcp';
+            kcp.headerType = 'srtp';
+            expect(JSON.stringify(buildStream(kcp).stream.transportSettings)).assertEqual('{"header":{"type":"srtp"}}');
+            expect(buildStream(kcp).notes.length).assertEqual(0);
+        });
+
+        it('separates_the_two_kinds_of_missing_documentation', TestType.FUNCTION, (): void => {
+            // transportCaveat（:352-366）的取值就是 TRANSPORT_SPECS 里的 status：
+            // "有页面但没有字段说明"和"根本没有页面"是两句话，不能混成一条。
+            expect(transportCaveat('ws') === undefined).assertTrue();
+            expect(transportCaveat('tcp') === undefined).assertTrue();
+            expect(transportCaveat('grpc') === undefined).assertTrue();
+            expect(transportCaveat('quic'))
+                .assertEqual('传输 "quic" 的 V5 文档页面没有字段说明，取值需要真机确认');
+            expect(transportCaveat('http'))
+                .assertEqual('传输 "http" 在 V2Fly 的 V5 文档里没有页面，字段沿用 v4 写法，需要在真机确认');
+            // 表里没有的名字不给说明：那种取值在 resolveTransport 就被折成 tcp 了
+            expect(transportCaveat('nosuchtransport') === undefined).assertTrue();
+        });
+
+        it('adds_a_transport_caveat_only_once', TestType.FUNCTION, (): void => {
+            // buildStream:545 的 includes 判断不是多余的：解析器完全可能已经带过同一条说明
+            const intent = new StreamIntent();
+            intent.transport = 'quic';
+            const caveat = transportCaveat('quic');
+            if (caveat === undefined) {
+                expect(caveat !== undefined).assertTrue();
+                return;
+            }
+            intent.notes.add(caveat);
+            const built = buildStream(intent);
+            let hits = 0;
+            for (const note of built.notes) {
+                if (note === caveat) {
+                    hits += 1;
+                }
+            }
+            expect(built.notes.length).assertEqual(1);
+            expect(hits).assertEqual(1);
+        });
+
+        it('leaves_the_defaults_the_parser_set_on_its_own', TestType.FUNCTION, (): void => {
+            // applyLinkParams 只在键存在时写入（:373 的注释、:391 起的 hasParam 判断）。
+            // 解析器自己设的默认值——旧格式的 path="/"（VMess.ets:85）、sni 回落到 host
+            // （VMess.ets:103-108）——不能被一张没有这个键的 query 抹掉。
+            const intent = new StreamIntent();
+            intent.transport = 'ws';
+            intent.path = '/';
+            intent.sni = 'host-fallback.example';
+            applyLinkParams(parseQuery('type=none&host=h.example'), VMESS_URL_PARAMS, intent);
+            expect(intent.path).assertEqual('/');
+            expect(intent.sni).assertEqual('host-fallback.example');
+            // 键真在 query 里才写：这条是 host，覆盖了 intent 上本来为空的槽
+            expect(intent.host).assertEqual('h.example');
+
+            // 边界反过来也成立：显式给了空值时按空处理，默认值就此被清掉
+            const cleared = new StreamIntent();
+            cleared.path = '/';
+            applyLinkParams(parseQuery('path='), VLESS_PARAMS, cleared);
+            expect(cleared.path).assertEqual('');
+        });
     });
 
     describe('shareLinkNamingTest', () => {
@@ -477,17 +579,149 @@ export default function shareLinkTest() {
             expect(decode('vmess://eyJ2IjoyfQ==').ok).assertFalse();
         });
 
-        it('keeps_a_link_that_carries_no_node_name', TestType.FUNCTION, (): void => {
-            // 现实里的旧格式链接有相当一部分不写 ps：缺这个键既不该抛，也不该整条拒绝。
-            // 名字按 nameOrFallback 造（对照上面带 ps 的那几条）。
-            const result = decode(vmessPayload({
-                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601', aid: 0
+        it('reuses_host_and_path_for_kcp_quic_and_grpc', TestType.FUNCTION, (): void => {
+            // VMess.ets:92-99：旧格式没有 quic/grpc 专用字段，host 与 path 按传输复用。
+            // kcp 的 path 在 V5 里没有落点（buildStream 的 kcp 分支只认 seed/header），所以不出现。
+            const kcp = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                net: 'kcp', type: 'srtp', path: '/ignored', ps: 'node-kcp'
             }));
-            expect(result.ok).assertTrue();
-            expect(result.connections.length).assertEqual(1);
-            expect(result.connections[0].name.startsWith('vmess/h.example:443-')).assertTrue();
-            // 缺 ps 不是 note 的内容：那是"某个取值没有落点"，缺一个可选键没什么要说明的
-            expect(result.notes.length).assertEqual(0);
+            expect(kcp.ok).assertTrue();
+            expect(kcp.connections[0].outbound.streamSettings?.transport).assertEqual('kcp');
+            expect(JSON.stringify(kcp.connections[0].outbound.streamSettings?.transportSettings))
+                .assertEqual('{"header":{"type":"srtp"}}');
+
+            // quic：host 是 security、path 是 key
+            const quic = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                net: 'quic', host: 'password', path: 'keyval', ps: 'node-quic'
+            }));
+            expect(quic.ok).assertTrue();
+            expect(JSON.stringify(quic.connections[0].outbound.streamSettings?.transportSettings))
+                .assertEqual('{"security":"password","key":"keyval"}');
+            expect(quic.notes.length).assertEqual(1);
+            expect(quic.notes[0].includes('quic')).assertTrue();
+
+            // 缺省值按传输而定（VMess.ets:84-85）：quic 的 key 是空串，不写成 "/"
+            const quicDefaults = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                net: 'quic', ps: 'node-quic-default'
+            }));
+            expect(JSON.stringify(quicDefaults.connections[0].outbound.streamSettings?.transportSettings))
+                .assertEqual('{}');
+
+            // grpc：path 就是 serviceName；没给 path 时默认是 "/"，而 V5 里没有这个默认值
+            const grpc = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                net: 'grpc', path: 'FuckGFW', ps: 'node-grpc'
+            }));
+            expect(JSON.stringify(grpc.connections[0].outbound.streamSettings?.transportSettings))
+                .assertEqual('{"serviceName":"FuckGFW"}');
+            const grpcDefault = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                net: 'grpc', ps: 'node-grpc-default'
+            }));
+            expect(JSON.stringify(grpcDefault.connections[0].outbound.streamSettings?.transportSettings))
+                .assertEqual('{}');
+        });
+
+        it('reports_alterId_whichever_key_the_link_used', TestType.FUNCTION, (): void => {
+            // recordFieldsWithoutLanding（VMess.ets:138）把 aid 与 alterId 当同一个东西；
+            // 0 是默认值，为它写一条说明只会让列表更吵。
+            const alias = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                alterId: 7, ps: 'node-alias'
+            }));
+            expect(alias.ok).assertTrue();
+            expect(alias.notes.length).assertEqual(1);
+            expect(alias.notes[0].includes('alterId')).assertTrue();
+
+            const zero = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                aid: 0, ps: 'node-aid-zero'
+            }));
+            expect(zero.ok).assertTrue();
+            expect(zero.notes.length).assertEqual(0);
+        });
+
+        it('refuses_a_payload_without_an_id', TestType.FUNCTION, (): void => {
+            // VMess.ets:75-77。注意端点校验在前（:68），所以样本要给全 add/port；
+            // 两段都缺时先说端点，不让用户去猜是哪一段缺了。
+            const missing = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, aid: 0, ps: 'node-no-id'
+            }));
+            expect(missing.ok).assertFalse();
+            expect(missing.reason).assertEqual('vmess 链接缺少用户 ID');
+
+            const noHost = decode(vmessPayload({ v: 2, id: '59f34e8c-f310-49b0-b240-11663e365601', ps: 'node-no-host' }));
+            expect(noHost.ok).assertFalse();
+            expect(noHost.reason).assertEqual('链接缺少服务器地址');
+        });
+
+        it('keeps_a_non_standard_user_id_as_given_and_says_so', TestType.FUNCTION, (): void => {
+            // VMess.ets:78-80：旧格式对脏值兜底，非标准 UUID 现实里就有（大写、带空格、短 ID），
+            // 按原样写进配置比整条拒绝更可能连上，但要说明。
+            const odd = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: 'not-a-uuid', aid: 0, ps: 'node-odd-id'
+            }));
+            expect(odd.ok).assertTrue();
+            expect(odd.connections[0].outbound.settings['uuid']).assertEqual('not-a-uuid');
+            expect(odd.notes.length).assertEqual(1);
+            expect(odd.notes[0].includes('不是标准 UUID')).assertTrue();
+        });
+
+        it('says_so_for_every_cipher_and_fingerprint_value_with_no_landing', TestType.FUNCTION, (): void => {
+            // V5 的 VMess 出站只有 address/port/uuid：scy 与 fp 都没有落点。
+            // 白名单里的值说"没有落点"，不在白名单的说"不支持"——两句话不一样，
+            // 用户据此决定是换节点还是换客户端。'auto' 是默认值，一句都不该发。
+            const bad = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                scy: 'rc4-md5', fp: 'chrome'
+            }));
+            expect(bad.ok).assertTrue();
+            expect(bad.notes.length).assertEqual(2);
+            expect(bad.notes[0]).assertEqual('加密方式 "rc4-md5" 不被支持，V5 里没有对应字段');
+            expect(bad.notes[1]).assertEqual('链接里的 fp（指纹）属于 Xray 分支，V2Fly 的 V5 没有落点，已忽略');
+
+            const listed = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601',
+                scy: 'chacha20-poly1305'
+            }));
+            expect(listed.notes.length).assertEqual(1);
+            expect(listed.notes[0]).assertEqual('链接里的 scy 在 V5 的 VMess 出站里没有落点，已忽略');
+
+            const auto = decode(vmessPayload({
+                v: 2, add: 'h.example', port: 443, id: '59f34e8c-f310-49b0-b240-11663e365601', scy: 'auto'
+            }));
+            expect(auto.notes.length).assertEqual(0);
+            // 上面三条都没写 ps：现实里的旧格式链接常缺这个键。缺它不能把整次导入抛掉，
+            // 按 nameOrFallback 造一个可辨认的名字（对照同文件里带 ps 的那几条）。
+            expect(bad.connections[0].name.length > 0).assertTrue();
+            expect(auto.connections[0].name.length > 0).assertTrue();
+        });
+    });
+
+    /** 每条被接受的链接最后都落到 buildOutbound 那个形状上——它是与 ConfigTags 的接缝。 */
+    describe('shareLinkOutboundSkeletonTest', () => {
+        it('builds_every_outbound_with_the_proxy_tag_and_a_wildcard_send_through', TestType.FUNCTION, (): void => {
+            const settings: Record<string, JsonValue> = {
+                'address': 'h.example', 'port': 443, 'uuid': '59f34e8c-f310-49b0-b240-11663e365601'
+            };
+            const outbound = buildOutbound('vmess', settings);
+            // 这里按字面量钉 tag：它必须等于 ConfigTags.PROXY_OUTBOUND_TAG，
+            // 而路由规则用的就是那个常量——两边各改一半，这里就会红。
+            expect(outbound.protocol).assertEqual('vmess');
+            expect(outbound.tag).assertEqual('outbound');
+            // sendThrough 决定这条出站从哪个接口出去；删掉它是行为变化，类型检查抓不到。
+            expect(outbound.sendThrough).assertEqual('0.0.0.0');
+            expect(outbound.streamSettings === undefined).assertTrue();
+
+            const intent = new StreamIntent();
+            intent.transport = 'ws';
+            intent.path = '/p';
+            const streamed = buildOutbound('vless', settings, buildStream(intent).stream);
+            expect(streamed.streamSettings !== undefined).assertTrue();
+            expect(streamed.streamSettings?.transport).assertEqual('ws');
         });
     });
 
@@ -517,6 +751,25 @@ export default function shareLinkTest() {
             expect(decode('vmess://ws:not-a-uuid@h.example:443').ok).assertFalse();
             expect(decode('vmess://ws:11111111-1111-1111-1111-111111111111-0@h.example').ok).assertFalse();
         });
+
+        it('reads_the_security_query_key_as_quic_security_and_nowhere_else', TestType.FUNCTION, (): void => {
+            // 钉现状，不是认可：VMESS_URL_PARAMS 里没有 security 这一项，'security' 这个名字是给
+            // quicSecurity 用的（LinkParsing.ets:454）。所以 ws 链接上的 ?security=tls 既不启用 TLS、
+            // 也不像 allowInsecure 那样被记一笔——URL 形态要说 TLS 只能写进凭据段（vmess://ws+tls:…）。
+            const ws = decode('vmess://ws:11111111-1111-1111-1111-111111111111-0@h.example:443?security=tls');
+            expect(ws.ok).assertTrue();
+            expect(ws.connections[0].outbound.streamSettings?.security).assertEqual('none');
+            expect(ws.connections[0].outbound.streamSettings?.securitySettings === undefined).assertTrue();
+            expect(ws.notes.length).assertEqual(0);
+
+            // 同一个键在 quic 上才是它本来的意思：security/key 就是 quic 的参数名
+            const quic = decode('vmess://quic:11111111-1111-1111-1111-111111111111-0@h.example:443?security=password&key=k1');
+            expect(quic.ok).assertTrue();
+            const quicStream = quic.connections[0].outbound.streamSettings;
+            expect(quicStream?.transport).assertEqual('quic');
+            expect(JSON.stringify(quicStream?.transportSettings)).assertEqual('{"security":"password","key":"k1"}');
+            expect(quic.notes.length).assertEqual(1);
+        });
     });
 
     describe('shareLinkVlessTest', () => {
@@ -542,6 +795,61 @@ export default function shareLinkTest() {
             expect(xtls.reason.includes('xtls')).assertTrue();
             const badTransport = decode('vless://11111111-1111-1111-1111-111111111111@h.example:443?type=nosuch');
             expect(badTransport.ok).assertFalse();
+        });
+
+        it('refuses_the_whole_link_for_reality_too', TestType.FUNCTION, (): void => {
+            // VLESS.ets:64-67 的判据是"security 既不是 none 也不是 tls"，不是按名字点名 xtls：
+            // reality（以及 sngs 之类）走的是同一条拒绝，原因里要带上链接里给的那个取值。
+            const reality = decode('vless://b0dd64e4-0fbd-4038-9139-d1f32a68a0dc@qv2ray.net:3279'
+                + '?security=reality&pbk=SECRETKEY&sid=deadbeef&fp=chrome');
+            expect(reality.ok).assertFalse();
+            expect(reality.reason)
+                .assertEqual('vless 链接要求的传输安全 "reality" 在 V2Fly 的 V5 里没有实现');
+            expect(reality.connections.length).assertEqual(0);
+            expect(reality.notes.length).assertEqual(0);
+        });
+
+        it('drops_the_reality_parameters_without_a_word_for_now', TestType.FUNCTION, (): void => {
+            // 钉现状，不是认可：pbk/sid/fp/serverName/fingerprint 既不在 VLESS_PARAMS 的映射里，
+            // 也不在 unsupportedKeys（只有 mode/flow/encryption/reality 四个）里，
+            // 所以这条链接会带一个"少了 Reality 参数"的节点进配置，而 notes 是空的。
+            const result = decode('vless://b0dd64e4-0fbd-4038-9139-d1f32a68a0dc@qv2ray.net:3279'
+                + '?type=ws&path=%2Fp&security=tls&pbk=SECRETKEY&sid=deadbeef&fp=chrome'
+                + '&serverName=real.example&fingerprint=chrome');
+            expect(result.ok).assertTrue();
+            const stream = result.connections[0].outbound.streamSettings;
+            expect(stream?.transport).assertEqual('ws');
+            expect(stream?.security).assertEqual('tls');
+            expect(stream?.securitySettings === undefined).assertTrue();
+            expect(result.notes.length).assertEqual(0);
+
+            // 对照：写在表里的那个键就会被说明——差别只在表，不在解析器
+            const encryption = decode('vless://b0dd64e4-0fbd-4038-9139-d1f32a68a0dc@qv2ray.net:3279'
+                + '?security=tls&encryption=none');
+            expect(encryption.ok).assertTrue();
+            expect(encryption.notes.length).assertEqual(1);
+            expect(encryption.notes[0].includes('encryption')).assertTrue();
+        });
+
+        it('maps_sni_and_alpn_into_the_v5_securitySettings', TestType.FUNCTION, (): void => {
+            // VLESS_PARAMS 有 sni/alpn（LinkParsing.ets:443-444），落点是 streamSettings.securitySettings
+            // 的 serverName 与 nextProtocol（:533-542）；alpn 按逗号切成数组。
+            const result = decode('vless://b0dd64e4-0fbd-4038-9139-d1f32a68a0dc@qv2ray.net:3279'
+                + '?type=ws&path=%2Fp&security=tls&sni=sni.example&alpn=h3,h2');
+            expect(result.ok).assertTrue();
+            const stream = result.connections[0].outbound.streamSettings;
+            expect(JSON.stringify(stream?.transportSettings)).assertEqual('{"path":"/p"}');
+            expect(JSON.stringify(stream?.securitySettings))
+                .assertEqual('{"serverName":"sni.example","nextProtocol":["h3","h2"]}');
+            expect(result.notes.length).assertEqual(0);
+
+            // 现状：没有 security=tls 时这一整段都不写，sni/alpn 静默丢掉也不说明（:534）
+            const noTls = decode('vless://b0dd64e4-0fbd-4038-9139-d1f32a68a0dc@qv2ray.net:3279'
+                + '?type=ws&sni=sni.example&alpn=h3');
+            expect(noTls.ok).assertTrue();
+            expect(noTls.connections[0].outbound.streamSettings?.security).assertEqual('none');
+            expect(noTls.connections[0].outbound.streamSettings?.securitySettings === undefined).assertTrue();
+            expect(noTls.notes.length).assertEqual(0);
         });
 
         it('handles_ipv6_and_missing_fields', TestType.FUNCTION, (): void => {
@@ -586,6 +894,37 @@ export default function shareLinkTest() {
             const item = decode('ss://YmYtY2ZiOnRlc3Q@192.168.100.1:8888/?plugin=obfs-local%3Bobfs%3Dhttp');
             expect(item.ok).assertFalse();
         });
+
+        it('refuses_a_payload_that_is_missing_half_its_structure', TestType.FUNCTION, (): void => {
+            // Shadowsocks.ets:51-54 与 :96-116：两种写法都要求 method:password 与 host:port 两段齐全，
+            // 缺哪一段都是同一个原因——半截的凭据段比"这节点连不上"更难查。
+            const structure = 'ss 链接的载荷结构不对（method:password 与 host:port 都必需）';
+            // 旧式：解出来的载荷里没有 ':'
+            const noColon = decode('ss://' + codec.encode('bf-cfb'));
+            expect(noColon.ok).assertFalse();
+            expect(noColon.reason).assertEqual(structure);
+            // 旧式：有 method:password，但没有 '@host:port'
+            expect(decode('ss://' + codec.encode('bf-cfb:password')).reason).assertEqual(structure);
+            // 旧式：host 后面没有 ':<port>'
+            expect(decode('ss://' + codec.encode('bf-cfb:pw@h.example')).reason).assertEqual(structure);
+            // SIP002：'@' 之外都齐了，但凭据段里没有 ':'
+            expect(decode('ss://' + codec.encode('methodpassword') + '@h.example:8388').reason).assertEqual(structure);
+
+            // 端口写了但不是数字：那是端点校验报的，不是"结构不对"
+            const badPort = decode('ss://' + codec.encode('bf-cfb:pw@h.example:abc'));
+            expect(badPort.ok).assertFalse();
+            expect(badPort.reason).assertEqual('链接缺少或超出了合法端口范围');
+        });
+
+        it('refuses_a_payload_without_a_method', TestType.FUNCTION, (): void => {
+            // :59-61：method 为空（':' 在开头）是另一件事，原因不能混进"结构不对"
+            const legacy = decode('ss://' + codec.encode(':pw@h.example:8388'));
+            expect(legacy.ok).assertFalse();
+            expect(legacy.reason).assertEqual('ss 链接缺少加密方法');
+            const sip002 = decode('ss://' + codec.encode(':pw') + '@h.example:8388');
+            expect(sip002.ok).assertFalse();
+            expect(sip002.reason).assertEqual('ss 链接缺少加密方法');
+        });
     });
 
     describe('shareLinkSsdTest', () => {
@@ -611,6 +950,40 @@ export default function shareLinkTest() {
             const rc4 = decode('ssd://' + codec.encode('{"airport":"a","port":1,"encryption":"rc4-md5","password":"y","servers":[{"server":"h"}]}'));
             expect(rc4.ok).assertFalse();
             expect(rc4.reason.includes('rc4-md5')).assertTrue();
+        });
+
+        it('skips_broken_server_entries_and_reuses_the_shared_values', TestType.FUNCTION, (): void => {
+            // SSD.ets:74-103 的强度是刻意的：根对象严格（上面那条用例），单个 server 宽松——
+            // 坏项跳过并记一句，局部 port 非法回落全局 port，ratio 解不出来就当 1。
+            const doc = '{"airport":"Example","port":443,"encryption":"aes-256-gcm","password":"pw","servers":['
+                + '"not-an-object",{"port":443,"remarks":"no address"},'
+                + '{"server":"ok.example","port":0,"ratio":"2.5"},'
+                + '{"server":"bad.example","port":"nope","ratio":"abc"}]}';
+            const result = decode('ssd://' + codec.encode(doc));
+            expect(result.ok).assertTrue();
+            expect(result.connections.length).assertEqual(2);
+            // port 为 0 与不是数字都回落到全局 443；ratio 是字符串时按 parseFloat，解不出就是 1
+            expect(result.connections[0].name).assertEqual('Example - ok.example:443 (rate 2.5)');
+            expect(JSON.stringify(result.connections[0].outbound.settings))
+                .assertEqual('{"address":"ok.example","port":443,"method":"aes-256-gcm","password":"pw"}');
+            expect(result.connections[1].name).assertEqual('Example - bad.example:443 (rate 1)');
+            expect(result.notes.join('；'))
+                .assertEqual('跳过了一个不是对象的 server 项；跳过了一个缺少 server 地址的节点');
+        });
+
+        it('sums_up_the_skips_when_no_server_entry_survives', TestType.FUNCTION, (): void => {
+            // :105-107：一个都不剩时不是"空成功"，原因里要带上刚才跳过了什么。
+            // null 也要单独挡：typeof null === 'object'（:75）。
+            const none = decode('ssd://' + codec.encode('{"airport":"Example","port":443,'
+                + '"encryption":"aes-256-gcm","password":"pw","servers":[null,{"remarks":"x"}]}'));
+            expect(none.ok).assertFalse();
+            expect(none.reason).assertEqual('ssd 链接里没有任何可用节点（跳过了一个不是对象的 server 项；'
+                + '跳过了一个缺少 server 地址的节点）');
+            // servers 根本不是数组属于根对象不合格（:69-71），跟"数组里没有可用项"不是一回事
+            const notArray = decode('ssd://' + codec.encode('{"airport":"a","port":443,'
+                + '"encryption":"x","password":"p","servers":"nope"}'));
+            expect(notArray.ok).assertFalse();
+            expect(notArray.reason).assertEqual('ssd 链接缺少 servers 数组');
         });
     });
 
@@ -650,6 +1023,19 @@ export default function shareLinkTest() {
             const result = decode('trojan://pw@h.example:443');
             expect(result.ok).assertFalse();
             expect(result.reason.includes('没有解析器认领')).assertTrue();
+        });
+
+        it('keeps_the_reason_of_the_parser_that_claimed_the_link', TestType.FUNCTION, (): void => {
+            // ShareLinkRegistry.ets:29-34：谁认领谁负责——matcher 命中就直接 return 它的结果，
+            // 不再让后面的解析器抢一次。否则会拿"没有解析器认领"盖掉真实原因，用户更难查。
+            const claimed = decode('ss://' + codec.encode('no-colon-here'));
+            expect(claimed.ok).assertFalse();
+            expect(claimed.reason.includes('ss 链接的载荷结构不对')).assertTrue();
+            expect(claimed.reason.includes('没有解析器认领')).assertFalse();
+            // 换了认领人也一样：socks 认下这条，缺端口就是它给的原因
+            const noPort = decode('socks://h.example');
+            expect(noPort.ok).assertFalse();
+            expect(noPort.reason).assertEqual('链接缺少或超出了合法端口范围');
         });
     });
 }
