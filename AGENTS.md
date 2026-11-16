@@ -25,6 +25,10 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
    备份侧的 `renderBackupConfigFiles` 是同一形状的第二个写入者，两处必须同源。落盘只在
    `core/config/ConfigManager.ets`。同一批文件还被 `core/config/Generation.ets` 和备份还原模块
    （`core/backup/`，另有详细文档 `entry/src/main/ets/core/backup/README.md`）读写。
+   组记录上的 `subscription`（订阅地址 + 上次导入时间，只在 `groups.json` 里，没有独立文件）就是这条
+   规则的第二个现场：**读它有三处**——`core/config/ConfigRecords.ts` 的 `readGroupSubscription`（唯一一份判定）、
+   `ConfigModel.normalizeGroupSubscription`（读盘）、`BackupModel.parseSnapshotParts`（快照）。
+   `parseSnapshotParts` 是**重建对象**而不是搬运，不在那里读出来的字段会在还原时被丢掉。
 
 ## 1. 环境准备
 
@@ -55,7 +59,8 @@ tar -xzf entry/src/main/cpp/core/product.tar.gz -C entry/src/main/cpp/core
 devecocli build                                  # 默认 product=default, build-mode=debug
 devecocli build --modules entry --build-mode release
 devecocli build clean
-devecocli check lint entry/src/main/ets --incremental   # 规则集见 code-linter.json5
+devecocli check lint entry/src/main/ets        # 规则集见 code-linter.json5；一次只接一个路径
+devecocli check lint entry/src/ohosTest        # 用例不参与 devecocli build，语法靠这一步与 build --modules 兜
 devecocli device                                 # 列设备
 devecocli run --module entry                     # 构建 + 安装 + 启动
 devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
@@ -69,27 +74,31 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 `hdc` 要用 `/data/app/bin/hdc`——PATH 上 Harmonybrew 那个 3.2.0f 连 `list targets` 都不回显（`hdc.org` 的 3.1.0e 会正常给 `[Empty]`）。
 
 代码的切法不变：`core/backup/BackupModel.ets`、`core/sharelink/LinkParsing.ets`、
-`core/vpnlaunch/LaunchModel.ets`（连同它调用的 `core/config/Generation.ets`）仍然不 import 系统 API
-（`util` / `hilog` / `fs` / `application`）。只是"纯"现在的理由是**决策与副作用分开、用例不用建 context
+`core/subscription/SubscriptionModel.ets`、`core/vpnlaunch/LaunchModel.ets`（连同它调用的
+`core/config/Generation.ets`）仍然不 import 系统 API（`util` / `hilog` / `fs` / `application` / `http`）。
+只是"纯"现在的理由是**决策与副作用分开、用例不用建 context
 或准备沙箱文件**，不再是"为了在无设备上跑"。
 
 `core/config/ConfigModel.ets` 是这条切法在配置侧的版本：它不 import `fs` / `application` / `BuildProfile`，
 也不 import `ConfigCommon.ets` 的读写函数——输入是摊平的文件正文，输出是 `{path, content}` 写计划。
 但它**保留 `Logger`**（以及经 `ISerializable` 传进来的 hilog）：那里的标准是"用例不用建 context、
-不准备沙箱文件"，不是零系统 API。`core/config/ConfigRecords.ts` 存 `IGroup` 等纯类型，理由与
-`WgParams.ts` 相同——纯层一 import 带 `fs` 的模块就破功。
+不准备沙箱文件"，不是零系统 API。`core/config/ConfigRecords.ts` 存 `IGroup`、`IGroupSubscription`（组的订阅信息，内联在 groups.json 的组记录里，
+没有独立文件）、`readGroupSubscription`（配置读盘与备份快照共用的那一份判定）和兜底组的 id 常量
+（`DEFAULT_GROUP_ID` / `SUBSCRIPTION_GROUP_ID`），理由与 `WgParams.ts` 相同——纯层一 import 带 `fs` 的模块就破功。
+`subscription` 在 `IGroup` 里是**必填**（普通组带一个 `address` 为空串的槽）：这样"是不是订阅组"只有 address
+一个判据，groups.json 也始终自描述。界面上要隐藏删除入口的，就是这两个常量。
 
 | 用例（都在 `entry/src/ohosTest/ets/test/`） | 覆盖的东西 | 要不要设备状态 |
 | --- | --- | --- |
-| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets`、`ConfigModel.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配、配置模型的记录格式与增删改/导入匹配 | 不要：不碰 fs、不建 context |
-| `BackupStore.test.ets`、`ShareLinkDecode.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为 | 要：这两类只能在沙箱里验 |
+| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets`、`ConfigModel.test.ets`、`SubscriptionModel.test.ets`、`RuntimeSupport.test.ets` | 备份格式与还原决策、分享链接解析与 V5 映射、启动装配（含生成配置每一项的字段值与 notes）、配置模型的记录格式与增删改/导入匹配/族属判定（端点 → IPv4/IPv6）、订阅正文的解状与分桶、内核错误串拆段与界面用的格式化/谓词 | 不要：不碰 fs、不建 context。`RuntimeSupport.test.ets` 的"不纯"只在 import（`utils/Common`、`pages/PageCommon`、`vpn/KernelFault`），用例本身不给任何设备状态 |
+| `BackupStore.test.ets`、`ShareLinkDecode.test.ets`、`ConfigManager.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为、落盘层的先删后写/写失败只回布尔/两条通知时序/settings.json 成功才推进内存、族属的进程内缓存（`ensureFamilies` 读正文把缓存取到最新、`familyOf` 只查表；它只保证取值，"哪些行重画"归界面判定） | 要：这三类只能在沙箱里验 |
 
-真机用例不许盖掉设备上现有的数据：走 `ConfigManager` 单例的那几步（`BackupStore.test.ets` 的导出/导入）
-先 `ConfigManager.setConfigDirForTest(<filesDir>/backup-it/config)` 把单例指到用例自建的临时目录，
-再 `reloadConfigurations()` 之后才跑；`afterAll` 删掉临时目录，把单例指回原路径**并且再 reload 一次**——
-只指路径不 reload，内存里留的就是临时目录那一套数据。`BackupStore.test.ets` 最后那条
-`leaves_the_users_real_config_dir_untouched` 钉的就是这个保证。之前它直接写 `config-debug/`——
-测试跑一遍就等于改了用户的 `groups.json` 和连接文件。
+真机用例不许盖掉设备上现有的数据：走 `ConfigManager` 单例的那几步（`BackupStore.test.ets` 的导出/导入、
+`ConfigManager.test.ets` 全部落盘用例）先 `ConfigManager.setConfigDirForTest(<filesDir>/…-it/config)`
+把单例指到用例自建的临时目录，再 `reloadConfigurations()` 之后才跑；`afterAll` 删掉临时目录，
+把单例指回原路径**并且再 reload 一次**——只指路径不 reload，内存里留的就是临时目录那一套数据。
+`BackupStore.test.ets` 与 `ConfigManager.test.ets` 末尾那条 `leaves_the_users_real_config_dir_untouched`
+钉的就是这个保证。之前它直接写 `config-debug/`——测试跑一遍就等于改了用户的 `groups.json` 和连接文件。
 
 新增用例文件后要在 `entry/src/ohosTest/ets/test/List.test.ets` 里注册，否则不会被执行。
 
@@ -102,24 +111,29 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 | `entry/src/main/module.json5` | Ability 声明：`EntryAbility`、`EntryBackupAbility`(backup)、`VpnAbility`(vpn)、权限 |
 | `entry/src/main/ets/entryability/EntryAbility.ets` | 冷启动：加载配置 → 保存 → `startBackgroundRunning`（taskKeeping + wantAgent 指向 VpnAbility） |
 | `entry/src/main/ets/pages/Index.ets` | Tabs 外壳：`Home` / `Configurations` / `Settings` |
-| `entry/src/main/ets/pages/Home.ets` | 分组+连接列表、导航分栏、增删改与校验 |
-| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗）、`HomeListRow`、`HomeEditSheet`、`HomeCommon`（列表派生视图与行尺寸） |
+| `entry/src/main/ets/pages/Home.ets` | 分组+连接列表、导航分栏（`DETAIL_ROUTE` / `GROUPS_ROUTE` 两条路由都在这里定义）、增删改与校验。每条连接的族属标记（"IPv4" / "IPv6"，文字来自 core 的既有常量，页面不再拼）：`aboutToAppear` 先 `await refreshFamilies()` 再建第一版列表——代价是冷启动对每条连接各读一次正文（只有 core 那份缓存是冷的时候），不再有"组里没重名就不花一次 I/O"这回事；取族属是全量收集 `allGroups` 的成员 id（**不**按搜索关键字过滤：过滤只影响显示，不该决定这条连接要不要取值），`ConfigManager.ensureFamilies(ids)` 只把 core 那份进程内缓存取到最新（返回 `void`）；**"哪些行旧了"由界面判定**：遍历 `connectionRowCache`，把 `row.family !== ConfigManager.familyOf(connId)` 的那几条丢掉再走一遍 `refreshGroupRows`（行缓存还空的时候等于只填缓存）。这条判定不能挪给 core：它写正文时在 `notifyChanged()` **之前**就已经把缓存更新到新值了，看不见界面上显示的还是旧值——按它回报的差分走，"编辑连接换 IP"和"订阅按身份复用同一个 id 换 IP"这两条最常见的情形都不会重画。族属是连接自身的属性，不依赖"显示在哪一组"，所以原先那层 组 id → 连接 id → 文字 的两层 Map、按组取、攒齐后一次性差分提交——全都没有存在理由（被两个组引用的连接本来就共用同一个行实例）。行实例上的 `family` 是 **readonly**，构造时读 `ConfigManager.familyOf`（同步、只查缓存）。`configListener` 先 `refreshGroupRows()` 再 `void this.refreshFamilies()`；`refreshGroupRows` **不**触发取族属：搜索框每个按键都会重算派生视图，那种改动不影响族属。**坑（实测）**：已经建好的行不会重新求值它传给 `HdsListItem` 的参数对象——挂 `@Trace`、换 `Repeat` 键值、宿主 `@Local`→`@Param` 三条路都不会让那一行的 build 再跑，只有"换新实例 + 换键值"重画，所以内层 `Repeat` 的 `.key()` 在 connId 之后接上了 `family`（见第 8 节最后一条） |
+| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗）、`HomeListRow`（一行连接：`@Param endpointFamily` 是那行族属标记，有值时走 HDS 的 `textItem.secondaryText` 并且**不设** `cardHeight`（让 HDS 按两行规格算），那份单独的 `TextModifier` 把它压到 12fp、用语义色 `ohos_id_color_text_tertiary` 淡一档）、`HomeEditSheet`、`HomeGroupsPage`（分组管理页：组的增删改查与订阅，含手动"更新订阅"）、`HomeCommon`（列表派生视图与行尺寸；`HomeConnectionRow.family` 是 readonly 而不是 `@Trace`，连接行的 `.key()` 把 family 接在 connId 后面，例外写在类注释上） |
 | `entry/src/main/ets/pages/Settings.ets` | WireGuard 参数、备份与还原入口 |
+| `entry/src/main/ets/pages/Configurations.ets` | 订阅页：取正文 → 看一眼 → 导进来。它只调 `core/subscription/` 与 `ConfigManager`，自己不再解正文（原先那段 base64 嗅探与逐行分派都在页面里，用例跑不到） |
 | `entry/src/main/ets/pages/FilterListDemo.ets` | vendored `module_filter_list` 的 demo，不属于主功能 |
-| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ `planCreateGroup`/`planImport`/`planRename`/`planMove`/`planRemove`/`planUpdateContent`/`planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords` + `parseRecordText`/`renderRecordText`/`endpointKeyOf`。id 由构造注入，用例给确定序列。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
-| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs`/`application`/`BuildProfile` 的**文件读写后端** + 单例 + 变更通知：定路径、读正文交给 model、把 model 的写计划落盘（先删后写）。公共 API 与拆分前一字不改；`createGroup`/`importConnections` 仍是批量导入的入口 |
-| `entry/src/main/ets/core/config/ConfigRecords.ts` | `IGroup`（就是 groups.json 里 `groups` 数组的元素）+ `IImportedConnection` / `IImportSummary`。必须放在纯 `.ts` 里，否则 `ConfigModel` 一 import `ConfigCommon.ets` 就把 `fs` 拖进来 |
+| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ 组的 `planCreateGroup`/`planRenameGroup`/`planRemoveGroup`/`planSetGroupSubscription` + 连接的 `planImport`/`planRename`/`planMove`/`planRemove`/`planUpdateContent`/`planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords`（含订阅槽的归一化）+ `parseRecordText`/`renderRecordText`/`endpointKeyOf`/`identityKeyOf`（认同一条连接用的是后者：端点 + uuid/password）+ 连接的**族属判定**（端点 → `IPv4` / `IPv6`：只有字面量 IP 才算，域名和读不出的写法是空串 = 界面上不显示标记；那两串标记文字就是这一层的常量，页面不再拼）。原先那套"按组找重名、同族属不止一条就分级带上地址/端口"的判定已删——族属是连接自身的属性，不需要按组比较。id 由构造注入，用例给确定序列；**时间戳由调用方传**（`planImport` 的 `importedAt`），model 自己不取时钟。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
+| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs`/`application`/`BuildProfile` 的**文件读写后端** + 单例 + 变更通知：定路径、读正文交给 model、把 model 的写计划落盘（先删后写）。返回值布尔一律表示"落盘是否成功"而不是"内存改没改"；`createGroup`/`importConnections`/`renameGroup`/`removeGroup`/`setGroupSubscription` 都是 `plan → applyChanges → notifyChanged` 的同一形状；连接的族属标记走一份**进程内缓存**：`familyOf(connId)` 同步查表（空串 = 不显示），`ensureFamilies(connIds)` 读正文把缓存取到最新，返回 `void`——**只保证取值**，"哪些行要重画"由界面拿自己显示的旧值比对出来（它不能回报：写正文的几条路径会先更新缓存再 `notifyChanged()`）。代价与旧的"按组找重名再只读涉及到的那几条正文"不同：**冷启动是每条连接一次读盘**，"组里没重名就一次 I/O 都不花"已经不成立，之后才是查表；`Date.now()` 在这里取 |
+| `entry/src/main/ets/core/config/ConfigRecords.ts` | `IGroup`（就是 groups.json 里 `groups` 数组的元素）+ `IGroupSubscription` + `readGroupSubscription`（配置读盘与备份快照共用的判定）+ 兜底组 id 常量 + `IImportedConnection` / `IImportSummary`。必须放在纯 `.ts` 里，否则 `ConfigModel` 一 import `ConfigCommon.ets` 就把 `fs` 拖进来 |
+| `entry/src/main/ets/core/config/Connection.ets` | groups.json 里**连接索引**那一半的活状态类：`@ObservedV2`，只有 `id` / `@Trace name` / `metadata`（正文不在这里，在 `connections/<id>.json`）。`ConfigModel.insertConnection` 与 `ingestRecords` 造的、`connections` Map 存的、Home 的行缓存按 id 复用的都是同一个实例——所以改名之类的写法是**改实例的 `@Trace`**，不是换新对象（换新对象才重画，见第 8 节那条坑） |
+| `entry/src/main/ets/core/config/ConfigMetadata.ets` | `Connection.metadata` 的可序列化包装：内部是 `Map`，`doSerialize` 时非字符串值丢掉并报错、`ValidMetaDataKey` 之外的 key **照样保留**只警告（磁盘上的未知字段不能在读回时消失）。合法 key 目前只有 `'protocol'`，那份白名单在 `ConfigMetadataTypes.ts` |
 | `entry/src/main/ets/core/config/ConfigCommon.ets` | 只剩 `readFullFile` / `writeTextFile` 两个搬字节的函数（解析与渲染归 `ConfigModel`） |
 | `entry/src/main/ets/core/config/ConfigTags.ts` | 所有出站/入站 tag、stats 端口、geo 文件路径的单一来源。路由规则按 tag 指向出站，**这些值必须同源**：改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处） |
 | `entry/src/main/ets/core/config/Generation.ets` | `ConfigurationBuilder`：在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard。**纯**（不 import `hilog`/`fs`）：跳过了什么一律进 `builder.notes`，由调用方落日志 |
 | `entry/src/main/ets/core/config/WgParams.ts` | `IWgParams`（WireGuard 出站的参数形状）+ `parseCidr`。持久化类 `WgSettings.ets` 里的 `WireGuardSettings` implements 它；生成配置的一侧只认这个接口，这样 `Generation` 不会被 `ISerializable → hilog` 拖住 |
 | `entry/src/main/ets/core/config/Config.ts` / `ConfigDefs.ts` / `ConfigMetadataTypes.ts` | 内核配置的纯类型（`.ts`，无 UI、无系统 API） |
-| `entry/src/main/ets/core/vpnlaunch/LaunchModel.ets` | 启动内核的**全部决策**，纯逻辑：`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER`、`ILaunchPayload`、`LaunchFailure`、`assemble()`。用例在 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` |
+| `entry/src/main/ets/core/vpnlaunch/LaunchModel.ets` | 启动内核的**全部决策**，纯逻辑：`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER`、`LAUNCH_PAYLOAD_PARAM`（want 里放载荷的那个键，写侧 `VpnLauncher` 读侧 `VpnAbility`）、`VPN_ABILITY_NAME`（起停、wantAgent 与 module.json5 同一处来源）、`ILaunchPayload`、`parseLaunchPayload()`（读回载荷并挡住空配置）、`LaunchFailure`、`assemble()`。用例在 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` |
 | `entry/src/main/ets/core/vpnlaunch/VpnLauncher.ets` | 起停内核的唯一副作用点：读连接文件、清 `access.log`/`error.log`、组 `Want`、调 `vpnExtension`、重启的 500ms 时序。`start()` 只返回 `LaunchFailure`，弹窗归界面 |
 | `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md` |
-| `entry/src/main/ets/core/sharelink/` | 分享链接导入：`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess`/`VMessUrl`/`VLESS`/`Shadowsocks`/`SocksHttp`/`SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util`/`hilog` 的边界，base64 由 `IBase64Codec` 注入） |
+| `entry/src/main/ets/core/sharelink/` | 分享链接导入：`ShareLinkIO.ets`（这一层的**类型与构造器**：`IShareLinkConnection`、三态结果 `IShareLinkDecodeResult`（`ok`/`reason`/`connections`/`notes`/`groupName`，三态必须分得开否则 UI 只能显示"导入失败"）、`rejectLink`/`acceptLink`/`acceptLinks`，以及注入点 `IBase64Codec` 与导入器接口 `IShareLinkImporter`。**它不是内部文件**：`SubscriptionModel.ets` 也 import `IBase64Codec` + `IShareLinkDecodeResult`，改它就是同时改两层），`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess`/`VMessUrl`/`VLESS`/`Shadowsocks`/`SocksHttp`/`SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util`/`hilog` 的边界，base64 由 `IBase64Codec` 注入） |
+| `entry/src/main/ets/core/subscription/` | 组的订阅。**两层，切法和 sharelink 一样**：`SubscriptionModel.ets` 纯——正文按哪种形状解（含 `://` 走明文逐行、否则先 base64）、跳过空行/注释、`https://` 行给一句人话、按 `groupName` 分桶、产出 `connectionRecordOf(outbound)` 那份"主出站 + 空路由骨架"的正文；base64 与"一行链接怎么解"都是注入的（`IBase64Codec` + `ShareLinkLineDecoder`），所以用例不建 context。`SubscriptionFetcher.ets` 是唯一碰 `@kit.NetworkKit` 的点，失败只返回 undefined，文案归界面。没有独立文件：订阅地址与上次时间就在 `groups.json` 的组记录里。用例在 `entry/src/ohosTest/ets/test/SubscriptionModel.test.ets` |
 | `entry/src/main/ets/vpn/VpnAbility.ets` | `VpnExtensionAbility`：建 TUN、替换 fd、起停内核、发内核事件 |
-| `entry/src/main/ets/vpn/VCoreManager.ets` | `libnative.so` 的 ArkTS 包装，错误串按 `>` 拆段后广播 |
+| `entry/src/main/ets/vpn/VCoreManager.ets` | `libnative.so` 的 ArkTS 包装，错误串拆段后广播；拆段的规则在 `vpn/KernelFault.ts`（那个文件 import native，用例进不去） |
+| `entry/src/main/ets/vpn/KernelFault.ts` | 纯 `.ts`：内核错误串按 `>` 拆段、去空白、丢空段，保证广播出去的一定是 `string[]`（空 message 就是一个空白对话框）。用例在 `entry/src/ohosTest/ets/test/RuntimeSupport.test.ets` |
 | `entry/src/main/ets/utils/Logging.ets` | 统一日志入口 `Logger.Info/Warn/Error` + 组件级 TAG |
 | `entry/src/main/ets/utils/CommonEventUtils.ets` | 进程内事件总线（内核状态、统计速率） |
 | `entry/src/main/cpp/` | `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物）、`types/libnative/` |
@@ -148,7 +162,10 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 - 装配步骤的顺序不能重排：`addStatsApi` 与 `addWireguard` 往 `router.rule` 头部 `unshift`，
   `addRules` 的两条 geo 直连规则在尾部 `push`——规则顺序就是匹配优先级。
 - `VpnAbility` 可能被系统按 wantAgent 重新拉起，`want.parameters` 是空的；空配置必须直接报错，不能交给内核
-  （内核只会回 `infra/conf/v5cfg: unable to load json > EOF`）。
+  （内核只会回 `infra/conf/v5cfg: unable to load json > EOF`）。这条判定在 `LaunchModel.parseLaunchPayload()`：
+  载荷的**键**（`LAUNCH_PAYLOAD_PARAM`）与"config 为空就不算有配置"的读法，写侧 `VpnLauncher` 与读侧
+  `VpnAbility` 共用同一份——以前 `'params'` 两边各写一遍字面量，改一处就是"参数读不到"，而那只真机能发现。
+  `VPN_ABILITY_NAME` 同理（起停两处 + EntryAbility 的 wantAgent + module.json5）。
 - 内核错误通过 `KernelEventType.Crashed` 事件传给 Home 页弹窗，**每个 Crashed 事件对应一个弹窗**：
   发空 message 就会有一个空白对话框。失败路径上不要补发多余的 Crashed 事件。
 - `ConfigurationBuilder.notes`（WG 未配置、CIDR 非法、取值被折叠）只由 `VpnLauncher` 落日志，
@@ -161,7 +178,7 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 `ConfigModel` 生成它们，`ConfigManager` 只拼到绝对路径（原先两边各拼了一遍 `connections/<id>.json`）：
 
 ```
-groups.json                # 分组 + 连接索引（id / name / metadata）
+groups.json                # 分组（含该组的 subscription 槽）+ 连接索引（id / name / metadata）
 settings.json              # WireGuard 参数
 connections/<connId>.json  # 每个连接一份完整内核配置
 backup.json                # 备份模块写的自描述快照
@@ -172,6 +189,32 @@ backup.json                # 备份模块写的自描述快照
 只在写成功后才推进内存（失败要留着旧值），所以渲染用的是传进来的那份而不是当前值。
 批量导入是"每组一次性读出正文 → `planImport` 匹配 → 一次写盘"，匹配只看内存里的
 `planned`（读出的正文 + 本次已计划正文），结果与写的调度无关——见第 8 节。
+
+### 组与订阅
+组的增删改查与订阅只有一个入口：`pages/components/HomeGroupsPage.ets`。它在 Home 的 `Navigation` 里，
+和连接详情页同级（`GROUPS_ROUTE` 与 `DETAIL_ROUTE` 都定义在 `Home.ets`，路由分发在 `detailPageMap`）。
+两条路进同一页：组头的 `…` 菜单 → 管理；右下角加号 → 直接进"新建分组"的表单。
+
+改组名、改订阅、删组都只重写 `groups.json`。删组会连带删 `connections/<id>.json`，但**只删最后一个引用
+就在本组的连接**——引用数是当场遍历 `groups` 推出来的，不落计数器（Qv2ray 存了 `__qvConnectionRefCount`，
+订阅更新时直接改列表不动它，于是计数会漂、坏数据要等下次启动才回收）。兜底组 `default` / `subscription`
+不给删：`seedDefaultGroups` 会把它们补回来，界面按 `ConfigRecords` 里的两个常量先把菜单项藏掉，
+`planRemoveGroup` 再兜一层。
+
+手动更新订阅这条链：
+`ConfigManager.setGroupSubscription`（存地址）→ 点"更新订阅"→ `fetchSubscriptionBody(address)`
+（唯一碰 `@kit.NetworkKit` 的地方）→ `parseSubscriptionBody(body, codec, decodeShareLink)` →
+`ConfigManager.importConnections(entries, groupId)` → 复用既有的 `planImport`（两趟：先在全批上做身份键匹配——端点 +
+uuid/password，再轮到名字；名字这一级的复用是**本批一次性**的，同名的 IPv4/IPv6 两条各留一条，不会互相覆盖）→
+`ConfigModel` 在该组带订阅地址时把 `subscription.updatedAt` 推进到传进来的 `importedAt`。
+要点：
+- **抓取失败不写任何东西**，尤其不动 `updatedAt`——"上次成功更新于"必须是事实。
+- 时间戳由调用方给（界面上是 `Date.now()`），`ConfigModel` 自己不取时钟；否则每个用例都要依赖运行时刻。
+- 正文不单独存：磁盘上只有解码后的连接配置，下次更新是覆盖写；`ConnectionId` 的稳定靠上面的两级匹配。
+- 本期**没有**自动刷新、没有 `updateInterval`、没有关键词过滤器、没有 SIP008。存了不用的字段就是
+  Qv2ray 那个没有任何写入点的 `importSource`（对照 `docs/qv2ray-group-subscription.md`）。
+- 派生视图那套规矩对组页同样成立：`@Trace` 的 Map 不会把组的增删传到界面，只有 `notifyChanged()` 会；
+  所以组页也登记监听、按 id 复用 `HomeGroupManageRow` 实例，把内容写进它的 `@Trace` 属性。
 
 ### 备份与还原
 两条入口（应用内导出/导入、系统级 `EntryBackupAbility`）共用 `BackupModel` 的格式与决策，细节、
@@ -213,11 +256,15 @@ backup.json                # 备份模块写的自描述快照
 2. native：同时检查 C++ 侧和 `Index.d.ts` 声明侧；`devecocli build` 会跑 CMake，缺 `core/` 产物时报的是环境问题。
 3. 用例：改动落在任何一层，先 `devecocli build --modules entry@ohosTest`（唯一的编译闸门——用例不参与
    `devecocli build`，写错了不会在这里之外的地方报出来），再 `hdc shell aa test -b me.moody.hv2ray
-   -m entry_test -s unittest OpenHarmonyTestRunner` 跑全部 6 个用例文件。
+   -m entry_test -s unittest OpenHarmonyTestRunner` 跑全部 9 个用例文件。
 4. 配置模型：同时验证持久化（`ConfigModel` 的格式与决策 + `ConfigManager` 的读写）和运行期生成
    （`Generation`）两条路径；改格式时 `entry/src/ohosTest/ets/test/ConfigModel.test.ets`（记录往返、
-   导入匹配、索引不变量）与 `entry/src/ohosTest/ets/test/BackupModel.test.ets`、
+   导入匹配、索引不变量、组的增删改与订阅槽的归一化）与 `entry/src/ohosTest/ets/test/BackupModel.test.ets`、
    `entry/src/ohosTest/ets/test/BackupStore.test.ets` 都要过——后两个才是磁盘落到真机上的守门人。
+   改 `groups.json` 里组的字段（例如 `subscription`）时，`parseSnapshotParts` 那条路必须一起测：
+   它是重建对象，不显式搬运的字段会在还原时静默丢掉。
+   改订阅正文的处理时 `entry/src/ohosTest/ets/test/SubscriptionModel.test.ets` 要过——它用注入的
+   base64 桩与"一行链接怎么解"的桩，所以不联网、不建 context。
 5. 启动装配：改 `LaunchModel` / `Generation` 时 `entry/src/ohosTest/ets/test/LaunchPlan.test.ets` 要过——
    它钉住了占位符、与 `ConfigTags` 的同源关系、`LaunchMode` 决定的出站顺序和规则顺序。这层要保持不
    import 系统 API：一旦把 `fs`/`hilog` 引进来，这些用例就得先造 context 和沙箱文件才跑得动，等于失去意义。
@@ -235,3 +282,19 @@ backup.json                # 备份模块写的自描述快照
 - 拆分改掉的两处竞态，别当回归：插入连接的正文现在是**按序 await** 落盘（原先 fire-and-forget，
   `notifyChanged()` 可能跑在文件存在之前）；同一次导入里重复端点的匹配只看内存 `planned`
   （原先取决于那次没等到的写有没有完成，会偶发开出两条）。`ConfigModel.test.ets` 钉的是新语义。
+  订阅页（`pages/Configurations.ets`）里"建组 + 导入"那一段原先也是 `forEach` + `void (async …)` 的
+  fire-and-forget，现在按序 await，同一个理由。
+- 删组是本仓第一个**一次改动删多个文件**的操作：`applyChanges` 先删后写，所以进程在中间被杀掉可能留下
+  "groups.json 已不引用、connections/ 里还有文件"的孤儿正文。这仍然只是日志级别的问题，
+  由备份侧报成 `orphan_connection_config`，不要说成"原子"。
+- 派生视图那一套"用 @Trace 驱动更新"对**带 UI Design 参数对象的行**不成立（做同名提示时实测：
+  文字写在 `HomeConnectionRow` 的 `@Trace` 上、换 `Repeat` 的键值、改成宿主 `@Local`→子组件 `@Param`，
+  三条路都不会让已经建好的那一行的 build 再跑；只有把它换成新实例重建才重画）。现在的族属标记就是
+  照这条事实做的，没有再赌一次：`HomeConnectionRow.family` 是 readonly，`Home.refreshFamilies` 拿"这一行
+  显示的值"与 `ConfigManager.familyOf` 比对，不一致的那几条从 `connectionRowCache` 里丢掉，内层 `Repeat`
+  的 `.key()` 在 connId 之后接上 family——换新实例 + 换键值才重画。**这个判定只能留在界面侧**：
+  core 写正文时先更新自己的缓存再 `notifyChanged()`，它不知道界面上还是旧值：按它回报的差分走就会漏——
+  编辑连接把 address 从 `1.2.3.4` 改成 `2001:db8::1`，那一行仍然显示 IPv4，要到重载或重启才变
+  （这条是读代码链得出的结论，不是真机实测）。
+  照这个推，改名不换实例时左列表那一行的标题大概也不会立刻变——**这条没有单独验证过**，别当已确认；
+  要验证就在 `HomeConnectionListItem` 里对 `primaryText` 的取值处打日志再改名看它是否重跑。

@@ -15,7 +15,6 @@
 /build-profile.json5
 compile_commands.json
 /.bitfun/
-/docs/qv2ray-ui-notes.md
-/docs/qv2ray-sharelink.md
+/docs/qv2ray-*.md
 /docs/v2fly-config-v4-vs-v5.md
 /reference/
