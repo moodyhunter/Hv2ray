@@ -419,6 +419,22 @@
     {
       "name": "err_backup_no_groups",
       "value": "备份中没有可还原的配置"
+    },
+    {
+      "name": "err_sub_fetch_failed",
+      "value": "订阅拉取失败"
+    },
+    {
+      "name": "msg_sub_imported",
+      "value": "导入完成，新增："
+    },
+    {
+      "name": "msg_sub_updated",
+      "value": "更新："
+    },
+    {
+      "name": "msg_group_imported",
+      "value": "已导入到分组："
     }
   ]
 }

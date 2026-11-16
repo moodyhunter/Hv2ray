@@ -423,6 +423,22 @@
     {
       "name": "err_backup_no_groups",
       "value": "The backup holds no configuration to restore"
+    },
+    {
+      "name": "err_sub_fetch_failed",
+      "value": "Could not fetch the subscription"
+    },
+    {
+      "name": "msg_sub_imported",
+      "value": "Imported. New: "
+    },
+    {
+      "name": "msg_sub_updated",
+      "value": "Updated: "
+    },
+    {
+      "name": "msg_group_imported",
+      "value": "Imported into group: "
     }
   ]
 }
