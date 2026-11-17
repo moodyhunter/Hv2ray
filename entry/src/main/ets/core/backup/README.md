@@ -30,7 +30,7 @@
 ```
 <filesDir>/config/            # debug 构建下这个目录名是 config-debug/
 ├── groups.json               # 分组（含该组的 subscription 槽）；顶层只有 groups 这一段
-├── connections.json          # 连接索引（id、name、metadata）——从 groups.json 拆出来的那一份
+├── connections.json          # 连接索引（id、name、tags、metadata）——从 groups.json 拆出来的那一份
 ├── settings.json             # WireGuard 设置
 ├── connections/<connId>.json # 每个连接一份完整 v2ray 配置
 └── backup.json               # 本模块写的合并快照（见第 4.2 节）
@@ -80,6 +80,12 @@
         "metadata": {
           "generated": false
         },
+        "tags": [
+          {
+            "type": "AddressFamily",
+            "value": "4"
+          }
+        ],
         "config": {
           "remarks": "HK-01",
           "server": "203.0.113.9",
@@ -111,11 +117,12 @@
 | `createdAt` | number | 生成时刻，epoch 毫秒。只用于展示与排查，不参与任何判断。 |
 | `appVersion` | object | 生成这份备份的应用版本（`code` = versionCode，`name` = versionName）。用于还原决策，见第 5 节。 |
 | `snapshot.groups[]` | array | `{ id, name, connections: string[] }`，与运行期 `IGroup` 同构。 |
-| `snapshot.connections[]` | array | `{ id, name, metadata, config? }` —— 就是连接索引那一层加上一份正文。`metadata` 是 `connections.json`（老配置里是 `groups.json` 内联的那段索引）里那份元数据原样搬运；`config` 是 `connections/<id>.json` 的内容，缺文件时该字段缺失（而不是写空对象）。 |
+| `snapshot.connections[]` | array | `{ id, name, metadata, tags, config? }` —— 就是连接索引那一层加上一份正文。`metadata` 是 `connections.json`（老配置里是 `groups.json` 内联的那段索引）里那份元数据原样搬运；`tags` 是索引条目上那组 `{ type, value }`，本层当**不透明结构**原样搬运、不做归一化（去重、排序、空值丢弃都归配置层的 `ConnectionTags.normalizeTags`），读不到就当空数组——**必须显式读出来**，`parseSnapshotParts` 是重建对象，不读的字段还原时就没了；`config` 是 `connections/<id>.json` 的内容，缺文件时该字段缺失（而不是写空对象）。 |
 | `snapshot.settings` | object | `settings.json` 原样搬运。 |
 
-**没有 schema 迁移层，因为不做有损反序列化**：`metadata` / `config` / `settings` 都按 `object` 搬运，Hv2ray 不认识的字段也照样带回来。所以新增字段不需要升版本；只有**结构本身**变了才需要升 `version` 并在这里加读取分支。
+**没有 schema 迁移层，因为不做有损反序列化**：`metadata` / `config` / `settings` 都按 `object` 搬运，`tags` 按 `object[]` 原样搬运，Hv2ray 不认识的字段也照样带回来。所以新增字段不需要升版本；只有**结构本身**变了才需要升 `version` 并在这里加读取分支。
 这一版就按这条规则处理：连接索引从 `groups.json` 拆到独立的 `connections.json`，**信封里 `snapshot` 的字段一个字没变**，变的只是它在磁盘上摊成几个文件——所以 `BACKUP_FORMAT_VERSION` 没有升，新老备份文件之间不需要任何转换。
+再下一版（连接 tag 那一支，工作区里还未提交）按的是同一条规则：它给 `snapshot.connections[]` 的条目加了一个 `tags` 字段——读不到给空数组、写侧始终以数组落盘，所以是**加字段**而不是改结构，`BACKUP_FORMAT_VERSION` 仍然是 1（`BackupModel.ets:23-25`：写 1，接受区间 `[1, 1]`）。
 
 `decodeBackupEnvelope()` 的判定顺序（任一不通过就返回 fatal issue，不给半成品）：
 
@@ -191,6 +198,12 @@ groups.json                      # 分组（引用索引里的 id）——引用
       "metadata": {
         "generated": false
       },
+      "tags": [
+        {
+          "type": "AddressFamily",
+          "value": "4"
+        }
+      ],
       "config": {
         "remarks": "HK-01",
         "server": "203.0.113.9",
@@ -201,9 +214,11 @@ groups.json                      # 分组（引用索引里的 id）——引用
 }
 ```
 
-两点需要知道：
+四点需要知道：
 
-- 写回的 `connections.json` 里每个连接会**多带一份 `config`**（`IBackupConnection` 的完整形状）。这不影响正确性：`Connection.Fill()` 只读 `id` / `name` / `metadata`，运行期正文始终从 `connections/<id>.json` 读。`collectBackupSnapshot()` 也只把它当缓存：独立文件在就用独立文件覆盖，独立文件不在就清空它并报 `missing_connection_config`，所以两个方向都稳定。保留完整形状是为了不在这里再造一遍索引的字段表。
+- 写回的 `connections.json` 里每个连接会**多带一份 `config`**（`IBackupConnection` 的完整形状）。这不影响正确性：`Connection.Fill()` 只按索引那四个字段的形状取值（`id` / `name` / `tags` / `metadata`），运行期正文始终从 `connections/<id>.json` 读。`collectBackupSnapshot()` 也只把它当缓存：独立文件在就用独立文件覆盖，独立文件不在就清空它并报 `missing_connection_config`，所以两个方向都稳定。保留完整形状是为了不在这里再造一遍索引的字段表。
+- `tags` 在这一层是**不透明结构**：`readConnectionTags` 只做形状判定（不是数组 → 空数组；项不是对象、或 `type` / `value` 不是字符串 → 丢掉那一项），**不归一化**——排序、去重、"哪个 type 能重复"全在配置层的 `ConnectionTags.normalizeTags`。合法项是**原样**带过去的，项上多出来的字段也不丢（与 `metadata` 同一条理由）；这一点与配置层不一样：`Connection.ets` 的 `readTags` 只重建 `{ type, value }` 两个字段，人手加进去的键读回来就没了。上面两份示例里只画了 `AddressFamily` 一条是示意：真实情况下一条端点是 IPv4 的派生连接还会带 `Protocol`（值就是正文主出站的协议名），用户手加的 `Manual` 可以有多条。
+- 键的顺序两个写入者不一样：本模块写 `connections.json` 用的是 `IBackupConnection` 的 `id` / `name` / `metadata` / `tags` / `config`，而 `ConfigModel.renderConnectionsIndexRecord`（冷启动那次 save）用的是 `Connection.doSerialize` 的 `id` / `name` / `tags` / `metadata`。JSON 对象的键序没有语义、读侧按键取值，所以两份读回来一样——但别拿 `diff` 去比这两次写出的文件。
 - `config` 缺失的连接不会生成 `connections/*.json`，只留一条 `missing_connection_config` 提醒；但它在 `connections.json` 里的那条索引照常写。
 
 ### 3.3 备份文件名
