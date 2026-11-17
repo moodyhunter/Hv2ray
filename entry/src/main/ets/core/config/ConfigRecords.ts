@@ -15,7 +15,7 @@
  * "等于默认值就不写"的序列化语义），groups.json 因此始终自描述、可读可手改。
  */
 
-import { ConfigRoot } from './Config';
+import type { ConfigRoot } from './Config';
 
 /** 组上的订阅信息。没有独立文件，只内联在 groups.json 的组记录里。 */
 export interface IGroupSubscription {

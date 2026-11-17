@@ -7,7 +7,7 @@
  * WgSettings.ets（→ ISerializable → hilog）或 utils/Common.ets（→ @kit.ArkTS）绕回系统 API。
  * 持久化类是 WireGuardSettings，它 implements 这里的接口；两边共用的只有这份形状。
  */
-import { CIDRObject } from "./Config";
+import type { CIDRObject } from "./Config";
 
 export interface IWgParams {
     privateKey: string;
