@@ -628,8 +628,8 @@ uuid/password，再轮到名字；名字这一级的复用是**本批一次性**
   `Connection`、`ConfigMetadata`、`WgSettings` 这五个子类加上 `parseRecordText` 的分派（`ConfigModel.ets:195`）都在
   那条链上，不是这个文件里能改完的事。**本包只登记，没有动。**
 - tag 那支代码**此刻仍未提交**：`git status --short` 里是 `M core/config/ConfigModel.ets`、`M core/config/Connection.ets`、
-  `M core/backup/BackupModel.ets`、`?? core/config/ConnectionTags.ts`、三个用例文件的 `M`（还有一处同类跟进
-  `M vpn/VpnAbility.ets`——`vpn/KernelFault.ets` 那处已经在 `109e539` 里收了，那处没有）。这份文档现在写的是**工作区里的形状**，
+  `M core/backup/BackupModel.ets`、`?? core/config/ConnectionTags.ts`、三个用例文件的 `M`（同类跟进的两处注释已经收了：
+  `vpn/KernelFault.ets` 在 `109e539`、`vpn/VpnAbility.ets` 在 `d566e04`）。这份文档现在写的是**工作区里的形状**，
   不是 `HEAD` 上的：`connections.json` 的条目带 `tags`、`planUpdateContent` 写三份、§3 的 `ConnectionTags.ts` 那行、
   §7.4 那段 tag 清单都是。引用的行号（`ConfigModel.ets:926-936` 那一类）随之会漂——下一次读这段之前先 `git status`，
   那支提交了就去核对代码，别只信这里。界面那一半**还没接上 tag**：`pages/` 里 grep 不到 `tags`，
