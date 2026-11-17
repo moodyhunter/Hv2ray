@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * WireGuard 出站的参数形状与 CIDR 解析。放在纯 .ts 里是有原因的：
+ * WireGuard 出站的参数形状与 CIDR 解析。放在不 import 系统 API 的那一层是有原因的（这条界线与后缀无关）：
  * 生成内核配置的一侧（core/config/Generation.ets）要用它，而那一侧必须保持纯——
  * 决策与副作用分开，覆盖它的用例不用准备任何设备状态。所以不能经由
  * WgSettings.ets（→ ISerializable → hilog）或 utils/Common.ets（→ @kit.ArkTS）绕回系统 API。

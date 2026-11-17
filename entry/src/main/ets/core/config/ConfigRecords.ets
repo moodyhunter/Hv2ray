@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 配置记录的纯类型。单独成一个 .ts 文件的理由和 WgParams.ts 一样：这些形状原先在
+ * 配置记录的纯类型。单独成一个文件的理由和 WgParams 一样：这些形状原先在
  * ConfigCommon.ets，而那个文件 import fs——决策层（ConfigModel.ets）只要 import 就会把
- * 文件系统拖进来，用例就得先准备沙箱文件才跑得动。
+ * 文件系统拖进来，用例就得先准备沙箱文件才跑得动。这一层的界线是"不 import 系统 API"，
+ * 与后缀无关。
  *
  * IGroup 就是 groups.json 里 groups 数组的元素；连接索引（id/name/metadata）在
  * Connection.ets，内核配置正文在 connections/<id>.json，两者都由 BackupModel 定义路径。
