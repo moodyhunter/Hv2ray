@@ -27,8 +27,8 @@ import { WireGuardSettings } from "./WgSettings";
 const TAG = 'config/ConfigManager';
 const CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config';
 
-// 这几个类型和两个兜底组 id 现在定义在纯的 ConfigRecords.ts（决策层与界面都要用，
-// 决策层不能 import 这个带 fs 的文件）。从这儿转出去：调用方的 import 语句不用改。
+// 这几个类型和两个兜底组 id 现在定义在 ConfigRecords.ets（那一层的界线是不 import 系统 API 与
+// native；决策层与界面都要用，决策层不能 import 这个带 fs 的文件）。从这儿转出去：调用方的 import 语句不用改。
 export { IImportedConnection, IImportSummary, DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID } from "./ConfigRecords";
 
 /** 删组的结果。界面要用 removedConnections 说明"顺带删掉了几条连接"，所以不止给一个布尔。 */

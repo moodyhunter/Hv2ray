@@ -10,7 +10,7 @@ import { IWgParams } from "./WgParams";
  * Keys, endpoints and addresses default to empty on purpose so that no
  * personal WireGuard information ends up in the source; they are filled in
  * the Settings page. Only protocol-neutral values keep a default.
- * 字段形状由 WgParams.ts 的 IWgParams 定义——生成配置的一侧只认那个接口。
+ * 字段形状由 WgParams.ets 的 IWgParams 定义——生成配置的一侧只认那个接口。
  */
 export class WireGuardSettings extends ISerializable implements IWgParams {
     privateKey: string = '';

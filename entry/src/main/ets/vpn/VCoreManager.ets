@@ -14,7 +14,7 @@ export namespace VCoreManager {
         try {
             native.startVCore(params.config, params.statsPort, params.directTag, params.proxyTag);
         } catch (e) {
-            // 拆段的规则在 vpn/KernelFault.ts：那边保证发出去的一定是 string[]，
+            // 拆段的规则在 vpn/KernelFault.ets：那边保证发出去的一定是 string[]，
             // 这里的职责只是把它广播出去。
             CommonEventUtils.publishKernelErrorEvent(KernelEventType.Crashed, splitKernelFault(e.message as string));
             return false;

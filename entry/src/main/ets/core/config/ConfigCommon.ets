@@ -4,8 +4,8 @@ import { util } from '@kit.ArkTS';
 
 const TAG = 'config/ConfigCommon';
 
-// IGroup / IImportedConnection / IImportSummary 在 ConfigRecords.ts：纯类型不能待在这个
-// import fs 的文件里，否则决策层一 import 就把文件系统拖进来。
+// IGroup / IImportedConnection / IImportSummary 在 ConfigRecords.ets：那份不 import 系统 API
+// 与 native，纯类型待在那里，决策层才不会被这个 import fs 的文件拖进文件系统。
 // 文本 → 记录对象、记录对象 → 文本的解析与渲染在 ConfigModel.ets（那里是格式的唯一来源）；
 // 这个文件只搬运字节。
 

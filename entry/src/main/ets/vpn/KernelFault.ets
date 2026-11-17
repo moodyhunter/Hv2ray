@@ -4,8 +4,8 @@
  * 内核错误串的拆分规则。和 WgParams / ConfigRecords 同一个理由（这一层的界线是"不 import
  * 系统 API"，与后缀无关）：
  * vpn/VCoreManager.ets 要 import libnative.so，用例进不去；而这段字符串处理恰恰决定了
- * 弹窗里有没有内容（AGENTS.md 第 4 节：每个 Crashed 事件对应一个弹窗，发空 message
- * 就是一个空白对话框）。所以判定留在这里，副作用留在 VCoreManager。
+ * 弹窗里写几行（AGENTS.md 第 4 节：每个 Crashed 事件对应一个弹窗；message 里一段都没有时
+ * Home 页用 err_kernel_start_failed 兜底，不弹空白框）。所以判定留在这里，副作用留在 VCoreManager。
  */
 
 /**
