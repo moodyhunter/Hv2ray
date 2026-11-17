@@ -73,8 +73,8 @@ export class VpnAbility extends VpnExtensionAbility {
                 CommonEventUtils.publishKernelErrorEvent(KernelEventType.Started);
             } else {
                 // 内核自己的错误内容由 StartVCore 作为 Crashed 事件发出去了。这里不能再补
-                // 一发不带 message 的事件：Home 页会为每个 Crashed 弹一个对话框，那条空的
-                // 就是"弹窗没有内容"。
+                // 一发不带 message 的事件：Home 页会为每个 Crashed 弹一个对话框，空的那条
+                // 只能落到 err_kernel_start_failed 那份兜底文案——等于白弹一个框。
                 return Promise.reject();
             }
         } catch (e) {
