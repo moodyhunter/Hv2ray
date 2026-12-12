@@ -64,6 +64,16 @@ export interface IBackupConnection {
     name: string;
     /** groups.json 里该连接的 metadata 原样保留，未知字段不丢。 */
     metadata: object;
+    /**
+     * 连接索引条目上的 tag 集合（docs/plan-connection-index-and-tags.md §4）。
+     * 这一层把它当**不透明结构**搬运，且刻意不 import 配置层的类型（备份层不依赖配置层的类型，
+     * 与不 import ConfigModel 是同一理由）：类型定义在 core/config/ConnectionTags.ts（`IConnectionTag`），
+     * 契约是字段名 `tags`、每项 `{ type: string, value: string }`——**配置层的字段名与类型必须与这里一致**，
+     * 否则这里读出来的是空数组、还原后用户的 tag 全丢。
+     * 与组的 subscription 槽同样是"parseSnapshotParts 必须显式搬运"的字段（AGENTS.md §0.3），
+     * 但备份层不做归一化：去重、排序、空值丢弃都归配置层的 normalizeTags（docs §3 不变量 1/2/3）。
+     */
+    tags: object[];
     /** connections/<id>.json 的内容；没有对应文件时该字段缺失。 */
     config?: object;
 }
@@ -334,7 +344,10 @@ export function parseSnapshotParts(groupsRaw: object, connectionsRaw: object | u
             const connection: IBackupConnection = {
                 id: id,
                 name: readStringField(item, 'name'),
-                metadata: typeof metadataRaw === 'object' ? metadataRaw as object : new Object()
+                metadata: typeof metadataRaw === 'object' ? metadataRaw as object : new Object(),
+                // tags 必须在这里显式读出来：这是"重建对象"而不是搬运，不读的字段还原时就没了
+                // （与上面组里的 subscription 槽是同一条坑，AGENTS.md §0.3 点名的就是这里）。
+                tags: readConnectionTags(asField(item, 'tags'))
             };
             // 备份信封把连接配置内联在这里；配置目录里它另存一份独立文件，
             // 由 collectBackupSnapshot 覆盖，不认索引里的那份残留。
@@ -389,6 +402,31 @@ function connectionEntriesOf(raw: object): object[] {
 }
 
 /**
+ * 索引条目上的 `tags`：形状是 `{ type: string, value: string }` 的数组（契约与类型定义的位置见
+ * IBackupConnection.tags 的注释——这里不 import core/config/ConnectionTags.ts，把它当不透明结构）。
+ * 缺失、不是数组 → 空数组；type 或 value 不是字符串的项整个丢弃，合法的项**原样**带过去（项上不认识的
+ * 额外字段也不丢，与 metadata 同一条理由：磁盘上的数据不能在读回时消失）。
+ * 不去重、不排序、不滤空 value——归一化是配置层 normalizeTags 的职责，备份层只负责"重建对象时不丢字段"。
+ */
+function readConnectionTags(raw: Object | undefined): object[] {
+    if (typeof raw !== 'object' || raw === null || !Array.isArray(raw)) {
+        return [];
+    }
+    const entries = raw as object[];
+    const tags: object[] = [];
+    for (let i = 0; i < entries.length; i++) {
+        const entry = entries[i];
+        if (typeof entry !== 'object' || entry === null) {
+            continue;
+        }
+        if (typeof asField(entry, 'type') === 'string' && typeof asField(entry, 'value') === 'string') {
+            tags.push(entry);
+        }
+    }
+    return tags;
+}
+
+/**
  * 把快照摊平成配置目录里的文件。config 缺失的连接不写正文文件。
  *
  * 写序照 ConfigModel 那条不变量（docs §3 第 4 条）：连接正文 → connections.json → groups.json。
@@ -409,10 +447,14 @@ export function renderBackupConfigFiles(snapshot: IBackupSnapshot): IBackupFileE
     }
 
     // 连接索引写进它自己那份文件；groups.json 从这一版起只有 groups（读侧仍认那段 legacy，见 indexSourcesOf）。
-    // 条目里会多带一份 config（IBackupConnection 的完整形状）：这不影响正确性——ConfigModel 读索引用的
-    // Connection.Fill 只认 id / name / metadata，运行期正文始终从 connections/<id>.json 读，而
+    // 条目按 IBackupConnection 的完整形状原样序列化，tags 与 metadata 一起带回去——parseSnapshotParts 显式
+    // 读出来的字段不能在这一头又丢了（用例：BackupModel.test.ets 的 connectionTagsCarryTest）。
+    // 条目里还会多带一份 config：这不影响正确性——ConfigModel 读索引用的 Connection.Fill 只认索引字段
+    // （id / name / tags / metadata），运行期正文始终从 connections/<id>.json 读，而
     // collectBackupSnapshot 也只把内联那份当缓存（独立文件在就覆盖、不在就清空并报 missing_connection_config），
     // 所以两个方向都稳定。保持写完整形状是为了不在这里再造一遍索引的字段表。
+    // 缺失的可选字段不写 null（undefined 不被 JSON.stringify 序列化）：tags 是必填、读侧缺失给空数组，
+    // 所以它始终以数组形式落盘，索引文件始终自描述——与组的 subscription 槽同一个做法。
     const indexRoot: object = new Object();
     indexRoot['connections'] = snapshot.connections;
     files.push({ path: CONNECTIONS_INDEX_FILE, content: JSON.stringify(indexRoot, undefined, 2) });

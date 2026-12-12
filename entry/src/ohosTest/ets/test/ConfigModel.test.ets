@@ -10,8 +10,9 @@
  * hilog 在测试进程里本来就能跑。
  *
  * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、连接索引拆成 connections.json 之后
- * 的**双读单写**（老格式里的 legacy 索引读得到、新索引优先、坏一份不带崩另一份）、导入时"身份优先、
- * 名字其次"的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
+ * 的**双读单写**（老格式里的 legacy 索引读得到、新索引优先、坏一份不带崩另一份）、索引上 `tags` 那份
+ * 字段（派生值怎么算、归一化与顺序、manual 不被自动改动、以及它和正文同批落盘——R1）、
+ * 导入时"身份优先、名字其次"的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
  * id 用确定序列，否则新建连接的 id 没法断言。
  */
 
@@ -22,6 +23,7 @@ import { ConfigRoot } from '../../../main/ets/core/config/Config';
 import {
     ConfigIdGenerator,
     ConfigModel,
+    derivedTagsOf,
     endpointFamilyOf,
     endpointKeyOf,
     identityKeyOf,
@@ -36,6 +38,16 @@ import {
     IImportedConnection,
     SUBSCRIPTION_GROUP_ID
 } from '../../../main/ets/core/config/ConfigRecords';
+import {
+    DERIVED_TAG_TYPES,
+    IConnectionTag,
+    isDerivedTagType,
+    manualTagsOf,
+    mergeTags,
+    normalizeTags,
+    sameTagSet,
+    tagsSignature
+} from '../../../main/ets/core/config/ConnectionTags';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 
 // ---------------------------------------------------------------- 测试输入
@@ -122,6 +134,27 @@ function memberIds(model: ConfigModel, groupId: string): string {
 function connectionText(changes: IConfigChanges, connId: string): string {
     const text = writeWith(changes, connectionConfigPath(connId));
     return text === undefined ? '' : text;
+}
+
+// ---------------------------------------------------------------- tag 的夹具
+
+/**
+ * tag 的 type 名与取值一律按字面量写：那两串就是磁盘上的词汇（connections.json 的条目字段，
+ * 备份层按同一形状原样搬运，界面按它做展示表）。写成导入的常量，"改格式"这件事在用例里就看不见了。
+ */
+function tagOf(type: string, value: string): IConnectionTag {
+    return { type: type, value: value };
+}
+
+/** 一组 tag 的一行可读形式：`AddressFamily=4,Protocol=vmess`。顺序、取值、条数全在这一串里。 */
+function tagText(tags: IConnectionTag[]): string {
+    return tags.map((tag: IConnectionTag): string => tag.type + '=' + tag.value).join(',');
+}
+
+/** 内存里那条连接当前的 tags——R1 的结果就是从这儿读出来的，界面上的行也读它。 */
+function liveTags(model: ConfigModel, connId: string): IConnectionTag[] {
+    const conn = model.getConnection(connId);
+    return conn === undefined ? [] : conn.tags;
 }
 
 export default function configModelTest() {
@@ -506,7 +539,10 @@ export default function configModelTest() {
             expect(identityKeyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
         });
 
-        // ------------------------------------------------------------ 族属标记
+        // ------------------------------------------------------------ 族属标记（上一版界面读的那一层）
+        // 这三条现在钉的是 endpointFamilyOf —— 'IPv4' / 'IPv6' / 空串的**界面文字**，ConfigManager 的
+        // 族属缓存还在用它，下一包（界面改读索引上的 tag）一起退役。判定本身的值域已经变成
+        // '4' / '6' / 空串，那部分由下面的 tag 用例钉；两种写法在这里是同一批输入。
 
         it('labels_a_literal_ip_with_its_family', TestType.FUNCTION, (): void => {
             // 那一行只有三个取值：'IPv4' / 'IPv6' / 空串。两个常量在 ConfigModel 里没有导出，
@@ -523,6 +559,8 @@ export default function configModelTest() {
         it('leaves_a_domain_alone_when_no_family_can_be_told', TestType.FUNCTION, (): void => {
             // 只有字面量 IP 才标：域名解析到 v4 还是 v6 是 DNS 的事，这一层不猜，也不退一步去写地址
             // （原先同名提示那三级里的"说不出族属就贴地址"已经退役——列表上那一行现在只说族属）。
+            // 注意这只是**界面文字**层的空串；tag 那一层这些形状各有其值（'domain'），
+            // 由 derives_the_family_and_protocol_from_the_body 钉住——docs D8 之后"不显示"不等于"数据上没有"。
             expect(endpointFamilyOf(rootOf('vmess', 'a.example', 443))).assertEqual('');
             // 域名里出现数字不算 IPv4；每一段过一遍 ≤255 才能把 "999.1.1.1" 这种挡掉。
             expect(endpointFamilyOf(rootOf('vmess', '1.2.3.4.example', 443))).assertEqual('');
@@ -537,7 +575,8 @@ export default function configModelTest() {
             // 没有正文（读不到、或还没落盘）就说不出族属：留空，而不是给一个"未知"。
             expect(endpointFamilyOf(undefined)).assertEqual('');
             // 端点的任何一段取不出来都算"说不出端点"。判定只有 primaryEndpoint 一份，
-            // 所以这里缺什么都是同一个答案：空串（与 endpointKeyOf 那一条钉的是同一批形状）。
+            // 所以这里缺什么都是同一个答案：空串（与 endpointKeyOf 那一条钉的是同一批形状；
+            // tag 那一侧同一个形状对应的是"两条派生都没有"，见 derives_no_tag_when_the_endpoint_cannot_be_read）。
             expect(endpointFamilyOf(JSON.parse('{}') as ConfigRoot)).assertEqual('');
             expect(endpointFamilyOf(JSON.parse('{"outbounds":[]}') as ConfigRoot)).assertEqual('');
             expect(endpointFamilyOf(JSON.parse('{"outbounds":[{"protocol":"vmess"}]}') as ConfigRoot)).assertEqual('');
@@ -553,6 +592,295 @@ export default function configModelTest() {
                 JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"","port":443}}]}') as ConfigRoot))
                 .assertEqual('');
         });
+
+        // ------------------------------------------------------------ tag：从正文派生（docs §4）
+
+        it('derives_the_family_and_protocol_from_the_body', TestType.FUNCTION, (): void => {
+            // 派生 tag 就是两条，顺序按 TAG_TYPE_ORDER（AddressFamily → Protocol）。
+            // AddressFamily 的值域现在是 '4' / '6' / 'domain' 三种：'domain' 是 docs D8 那条
+            // "落盘但界面按展示表关掉"，界面上不显示不再等于数据上没有。
+            expect(tagText(derivedTagsOf(rootOf('vmess', '1.2.3.4', 443))))
+                .assertEqual('AddressFamily=4,Protocol=vmess');
+            // 带方括号的 IPv6（跟端口连写时必须这么写）、大写十六进制、'::1' 缩写，都是同一族。
+            expect(tagText(derivedTagsOf(rootOf('vmess', '[2001:db8::1]', 443))))
+                .assertEqual('AddressFamily=6,Protocol=vmess');
+            expect(tagText(derivedTagsOf(rootOf('trojan', '2001:DB8::1', 443))))
+                .assertEqual('AddressFamily=6,Protocol=trojan');
+            expect(tagText(derivedTagsOf(rootOf('vless', '::1', 443)))).assertEqual('AddressFamily=6,Protocol=vless');
+            // 有 address 但不是字面量 IP → 'domain'：域名、写坏的 IPv4（每段要过 ≤255）、
+            // 把 "1.2.3.4:443" 整段塞进 address 的手滑（只带一个 ':' 不算 v6）。
+            expect(tagText(derivedTagsOf(rootOf('vmess', 'a.example', 443))))
+                .assertEqual('AddressFamily=domain,Protocol=vmess');
+            expect(tagText(derivedTagsOf(rootOf('shadowsocks', '999.1.1.1', 8388))))
+                .assertEqual('AddressFamily=domain,Protocol=shadowsocks');
+            expect(tagText(derivedTagsOf(rootOf('vmess', '256.0.0.1', 443))))
+                .assertEqual('AddressFamily=domain,Protocol=vmess');
+            expect(tagText(derivedTagsOf(rootOf('vmess', '1.2.3.4:443', 8443))))
+                .assertEqual('AddressFamily=domain,Protocol=vmess');
+            // 协议名原样带上，不映射、不改大小写：这一条要能在界面上对回正文里的那个出站。
+            expect(tagText(derivedTagsOf(rootOf('Custom', '1.2.3.4', 443)))).assertEqual('AddressFamily=4,Protocol=Custom');
+        });
+
+        it('derives_no_tag_when_the_endpoint_cannot_be_read', TestType.FUNCTION, (): void => {
+            // 没有正文（读不到、或还没落盘）→ 一条都不打，而不是打一个空值或"unknown"。
+            expect(derivedTagsOf(undefined).length).assertEqual(0);
+            // 端点的任何一段取不出来都算"说不出端点"：AddressFamily 与 Protocol 两条都没有——
+            // 一条只说得出协议的正文，贴个协议名上去会让人以为这条连接别的都能说。
+            // 判定只有 primaryEndpoint 一份，所以这几行与 endpointKeyOf / endpointFamilyOf 那几条
+            // 钉的是同一批形状。
+            expect(derivedTagsOf(JSON.parse('{}') as ConfigRoot).length).assertEqual(0);
+            expect(derivedTagsOf(JSON.parse('{"outbounds":[]}') as ConfigRoot).length).assertEqual(0);
+            expect(derivedTagsOf(JSON.parse('{"outbounds":[{"protocol":"vmess"}]}') as ConfigRoot).length)
+                .assertEqual(0);
+            expect(derivedTagsOf(
+                JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"1.2.3.4"}}]}') as ConfigRoot)
+                .length).assertEqual(0);
+            expect(derivedTagsOf(
+                JSON.parse('{"outbounds":[{"settings":{"address":"1.2.3.4","port":443}}]}') as ConfigRoot).length)
+                .assertEqual(0);
+            // address 是空串：端点读不出，走的是上面那一支，不是 'domain'。
+            expect(derivedTagsOf(
+                JSON.parse('{"outbounds":[{"protocol":"vmess","settings":{"address":"","port":443}}]}') as ConfigRoot)
+                .length).assertEqual(0);
+            // 反过来的形状要说得清：没有 protocol 但有 address 时 primaryEndpoint 已经判"读不出端点"，
+            // 所以不会出现"只有一条 AddressFamily、没有 Protocol"的半份派生结果。
+            const half = JSON.parse('{"outbounds":[{"settings":{"address":"a.example","port":443}}]}') as ConfigRoot;
+            expect(derivedTagsOf(half).length).assertEqual(0);
+        });
+
+        it('every_declared_derived_type_is_produced_and_reported_as_derived', TestType.FUNCTION, (): void => {
+            // 两份清单必须同集合：ConfigModel 的 DERIVED_TAG_SOURCES（怎么算）与 ConnectionTags 的
+            // DERIVED_TAG_TYPES（是不是派生）。漂了有两种坏法——只进注册表：这条会被当 manual，用户
+            // 一改就把派生值顶掉；只进词汇表：它永远算不出来，却从不允许用户编辑。两个方向都在这儿钉。
+            const derived = derivedTagsOf(rootOf('vmess', '1.2.3.4', 443));
+            for (const type of DERIVED_TAG_TYPES) {
+                const produced = derived.filter((tag: IConnectionTag): boolean => tag.type === type);
+                expect(produced.length).assertEqual(1);
+            }
+            for (const tag of derived) {
+                expect(isDerivedTagType(tag.type)).assertTrue();
+            }
+            // manual 那一侧一条都不该有：派生值混进 manual，下一次刷新就留不住了。
+            expect(manualTagsOf(derived).length).assertEqual(0);
+        });
+
+        // ------------------------------------------------------------ tag：归一化与合并
+
+        it('normalizes_duplicates_and_drops_empty_values', TestType.FUNCTION, (): void => {
+            // 派生类型每个 type 最多一条：留第一条（正文里只有一个主出站，多出来的一定是坏数据）。
+            expect(tagText(normalizeTags([tagOf('AddressFamily', '4'), tagOf('AddressFamily', '6')])))
+                .assertEqual('AddressFamily=4');
+            expect(tagText(normalizeTags([tagOf('Protocol', 'vmess'), tagOf('Protocol', 'trojan')])))
+                .assertEqual('Protocol=vmess');
+            // Manual 是唯一允许多值的类型：按 (type,value) 去重，并保持用户写入的先后顺序
+            // （那个顺序就是界面上胶囊的顺序）。
+            expect(tagText(normalizeTags([tagOf('Manual', 'b'), tagOf('Manual', 'a'), tagOf('Manual', 'b')])))
+                .assertEqual('Manual=b,Manual=a');
+            // 空值 / 空 type：整条丢掉。它们落在索引里就是一条没有信息量的记录，落在界面上是一个空胶囊。
+            expect(tagText(normalizeTags([tagOf('Manual', ''), tagOf('', 'x'), tagOf('Manual', 'keep')])))
+                .assertEqual('Manual=keep');
+            // 非字符串的值也只能在这里挡：类型上它是 string，运行时不一定是——磁盘是人也能改的文件。
+            // 走 JSON.parse 而不是字面量：这里要的就是"静态类型之外的那份运行时形状"。
+            const runtimeShapes = '[{"type":"Manual","value":7},{"type":8,"value":"x"},'
+                + '{"type":"Manual","value":null},{"type":null,"value":null},{"type":"Manual","value":"ok"}]';
+            const broken = JSON.parse(runtimeShapes) as IConnectionTag[];
+            expect(tagText(normalizeTags(broken))).assertEqual('Manual=ok');
+            // 同一份形状从 tagsSignature 里也看不见（不是只归一化一条路挡得住）。
+            expect(tagsSignature(broken)).assertEqual(tagsSignature([tagOf('Manual', 'ok')]));
+        });
+
+        it('orders_known_types_first_and_keeps_unknown_types', TestType.FUNCTION, (): void => {
+            // 顺序是数据驱动的（TAG_TYPE_ORDER），没有按具体 type 的 if。
+            expect(tagText(normalizeTags([
+                tagOf('Whatever', 'u2'), tagOf('Whatever', 'u1'), tagOf('Manual', 'm'),
+                tagOf('Protocol', 'vmess'), tagOf('AddressFamily', '4')
+            ]))).assertEqual('AddressFamily=4,Protocol=vmess,Manual=m,Whatever=u2');
+            // 未知 type 原样保留、排在已知类型之后并保持它们的相对顺序（u2 在 u1 之前就是输入里的顺序）；
+            // 它按可编辑对待（isDerivedTagType 为假），也不在 MULTI_VALUE_TAG_TYPES 里，所以每个 type 只留一条。
+            expect(isDerivedTagType('Whatever')).assertFalse();
+        });
+
+        it('merge_replaces_only_the_derived_tags', TestType.FUNCTION, (): void => {
+            // R1 的核心：换派生、留 manual。一条都不许少——用户手加的 tag 被自动改动是最难解释的坏法。
+            const existing = [
+                tagOf('AddressFamily', '4'), tagOf('Protocol', 'vmess'),
+                tagOf('Manual', 'home'), tagOf('Manual', 'work'), tagOf('Whatever', 'keep')
+            ];
+            expect(tagText(mergeTags(existing, derivedTagsOf(rootOf('trojan', '2001:db8::1', 443)))))
+                .assertEqual('AddressFamily=6,Protocol=trojan,Manual=home,Manual=work,Whatever=keep');
+            // 传进来的是整份现有 tag（没先取 manual）也必须一样：派生类型在这一歩一定被新值顶掉，
+            // 否则"磁盘上手改过的 AddressFamily"会永远压着正文里算出来的那个。
+            expect(tagText(mergeTags(existing, derivedTagsOf(rootOf('trojan', '1.1.1.1', 443)))))
+                .assertEqual('AddressFamily=4,Protocol=trojan,Manual=home,Manual=work,Whatever=keep');
+            // 正文读不出时派生是空的：这一句要的是"派生算不出来就不留旧值"——旧值是上一条正文的，
+            // 而 manual 还是全留。
+            expect(tagText(mergeTags(existing, derivedTagsOf(undefined))))
+                .assertEqual('Manual=home,Manual=work,Whatever=keep');
+        });
+
+        it('compares_tag_sets_regardless_of_order', TestType.FUNCTION, (): void => {
+            const one = [tagOf('AddressFamily', '4'), tagOf('Manual', 'home'), tagOf('Protocol', 'vmess')];
+            const shuffled = [tagOf('Protocol', 'vmess'), tagOf('AddressFamily', '4'), tagOf('Manual', 'home')];
+            // 界面用它判"这一行显示的还是不是当前那份 tag"：换个排列不该让一行重建。
+            expect(sameTagSet(one, shuffled)).assertTrue();
+            expect(tagsSignature(one)).assertEqual(tagsSignature(shuffled));
+            // 差一个值就是两组不同的 tag（这正是"改 address 之后那一行要重画"的判据）。
+            expect(sameTagSet(one, [tagOf('AddressFamily', '6'), tagOf('Manual', 'home'),
+                tagOf('Protocol', 'vmess')])).assertFalse();
+            // 空值 / 重复项按归一化之后再比：那两份在磁盘上是同一组东西。
+            expect(sameTagSet(one, one.concat([tagOf('AddressFamily', '6'), tagOf('Manual', '')]))).assertTrue();
+            expect(tagsSignature([])).assertEqual('');
+            // 分隔符不会把两组不同的 (type,value) 撞进同一个串：键带长度前缀。
+            expect(tagsSignature([tagOf('A', 'B|C')]) === tagsSignature([tagOf('A|B', 'C')])).assertFalse();
+        });
+
+        // ------------------------------------------------------------ tag 落到索引上（读盘 / R1）
+
+        it('carries_the_tags_through_the_connections_index_verbatim', TestType.FUNCTION, (): void => {
+            const first = seededModel();
+            expect(first.planAddConnection('default', 'node-a', rootOf('vmess', '1.2.3.4', 443)).ok).assertTrue();
+            const groups = first.renderGroupsRecord().content;
+            const indexText = first.renderConnectionsIndexRecord().content;
+            // `tags` 与 id / name / metadata 并列在索引条目上（docs §2.2）：备份层按同一个字段名、
+            // 同一个 {type,value} 形状原样搬运，所以这里连字段名都要钉住。
+            expect(indexText.includes('"tags": [')).assertTrue();
+            expect(indexText.includes('"type": "AddressFamily"')).assertTrue();
+            expect(indexText.includes('"value": "4"')).assertTrue();
+            expect(indexText.includes('"type": "Protocol"')).assertTrue();
+
+            const second = new ConfigModel(makeIdSequence());
+            second.ingestRecords(groups, undefined, indexText);
+            expect(tagText(liveTags(second, 'c1'))).assertEqual('AddressFamily=4,Protocol=vmess');
+            // 逐字往返：读回来再渲染必须还是那一段文本，否则还原会越写越变。
+            expect(second.renderGroupsRecord().content).assertEqual(groups);
+            expect(second.renderConnectionsIndexRecord().content).assertEqual(indexText);
+        });
+
+        it('normalizes_the_tags_of_either_index_source', TestType.FUNCTION, (): void => {
+            // 两条读路（connections.json / groups.json 里那段 legacy）过的是**同一个**归一化：
+            // 两个 Root 的 doFill 都是 new Connection() + Fill。写成两套，半迁移状态下同一个 id
+            // 就有两个答案；还原之后就是"groups.json 引用着索引里没有的标记"。
+            const payload = '[{"id":"one","name":"n-one","tags":['
+                + '{"type":"Whatever","value":"keep"},{"type":"Manual","value":"b"},'
+                + '{"type":"AddressFamily","value":"6"},{"type":"AddressFamily","value":"4"},'
+                + '{"type":"Manual","value":"b"},{"type":"Manual","value":"a"},{"type":"Protocol","value":7}'
+                + '],"metadata":{}}]';
+            const fromIndex = new ConfigModel(makeIdSequence());
+            fromIndex.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":["one"]}]'),
+                undefined, connectionsIndexText(payload));
+            const fromLegacy = new ConfigModel(makeIdSequence());
+            fromLegacy.ingestRecords(legacyGroupsText(
+                '[{"id":"default","name":"Default","connections":["one"]}]', payload), undefined, undefined);
+            // 派生类型只留第一条（6，不是 4）；Manual 去重并保持写入序（b 在前）；非字符串的 Protocol
+            // 整项丢掉；未知 type 原样保留并排在已知类型之后。
+            const expected = 'AddressFamily=6,Manual=b,Manual=a,Whatever=keep';
+            expect(tagText(liveTags(fromIndex, 'one'))).assertEqual(expected);
+            expect(tagText(liveTags(fromLegacy, 'one'))).assertEqual(expected);
+        });
+
+        it('writes_an_empty_tags_array_instead_of_omitting_the_field', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            // 端点读不出来的正文：两条派生都算不出，索引上落的是空数组——
+            // 缺键与空数组在磁盘上必须是同一个意思，读侧不必猜"没有这个键算什么"。
+            model.planAddConnection('default', 'broken-node', JSON.parse('{"outbounds":[]}') as ConfigRoot);
+            expect(liveTags(model, 'c1').length).assertEqual(0);
+            expect(model.renderConnectionsIndexRecord().content.includes('"tags": []')).assertTrue();
+
+            // 老配置里根本没有这个键：读回来同样是空数组，不是 undefined，也不抛。
+            const legacy = new ConfigModel(makeIdSequence());
+            legacy.ingestRecords(legacyGroupsText('[{"id":"default","name":"Default","connections":["one"]}]',
+                '[{"id":"one","name":"n-one","metadata":{}}]'), undefined, undefined);
+            expect(liveTags(legacy, 'one').length).assertEqual(0);
+            expect(legacy.renderConnectionsIndexRecord().content.includes('"tags": []')).assertTrue();
+
+            // tags 写成别的形状只影响那一条，不带崩整份索引（"坏一份不带崩另一份"那条规则的同族）。
+            const odd = new ConfigModel(makeIdSequence());
+            odd.ingestRecords(undefined, undefined, connectionsIndexText(
+                '[{"id":"two","name":"n-two","tags":"nope","metadata":{}},'
+                + '{"id":"three","name":"n-three","tags":null,"metadata":{}},'
+                + '{"id":"four","name":"n-four","tags":[{"type":"Manual"}],"metadata":{}}]'));
+            expect(liveTags(odd, 'two').length).assertEqual(0);
+            expect(liveTags(odd, 'three').length).assertEqual(0);
+            expect(liveTags(odd, 'four').length).assertEqual(0);
+            // 索引里这三条还在：读 tags 读不出不影响 id / name 那一份（界面上的行还得建得出来）。
+            expect(odd.allConnections.size).assertEqual(3);
+        });
+
+        it('derives_the_tags_of_a_new_connection_from_the_body_written', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            expect(model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443)).ok).assertTrue();
+            // 新建路径的 tag 是随正文一起算的，不靠"下一次读到这条再补"（那是 R2，在 ConfigManager）。
+            expect(tagText(liveTags(model, 'c1'))).assertEqual('AddressFamily=domain,Protocol=vmess');
+            const added = model.planAddConnection('default', 'node-b', rootOf('vmess', '::1', 443));
+            expect(added.ok).assertTrue();
+            expect(tagText(liveTags(model, 'c2'))).assertEqual('AddressFamily=6,Protocol=vmess');
+            expect(writePaths(added.changes))
+                .assertEqual(`${connectionConfigPath('c2')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            const indexText = writeWith(added.changes, CONNECTIONS_INDEX_FILE);
+            expect(indexText !== undefined && indexText.includes('"value": "domain"')).assertTrue();
+            expect(indexText !== undefined && indexText.includes('"value": "6"')).assertTrue();
+        });
+
+        it('refreshes_the_tags_on_both_branches_of_an_import', TestType.FUNCTION, (): void => {
+            const model = seededModel();
+            // 新建分支。
+            const created = model.planImport('subscription', [entryOf('node-a', 'vmess', '1.2.3.4', 443)],
+                emptyContents(), FIXED_IMPORT_AT);
+            expect(created.summary.created).assertEqual(1);
+            expect(tagText(liveTags(model, 'c1'))).assertEqual('AddressFamily=4,Protocol=vmess');
+
+            // 复用分支（这里按名字命中：端点换了，身份对不上）——换 IP 就是换一族，标记不跟着换
+            // 就是磁盘上留着一个说过"IPv4"的条目。
+            const contents = new Map<string, ConfigRoot>();
+            contents.set('c1', rootOf('vmess', '1.2.3.4', 443));
+            const reused = model.planImport('subscription', [entryOf('node-a', 'vmess', '2001:db8::1', 443)],
+                contents, FIXED_IMPORT_AT);
+            expect(reused.summary.updated).assertEqual(1);
+            expect(reused.summary.created).assertEqual(0);
+            expect(tagText(liveTags(model, 'c1'))).assertEqual('AddressFamily=6,Protocol=vmess');
+            const indexText = writeWith(reused.changes, CONNECTIONS_INDEX_FILE);
+            expect(indexText !== undefined && indexText.includes('"value": "6"')).assertTrue();
+            expect(indexText !== undefined && indexText.includes('"value": "4"')).assertFalse();
+            // 改正文换标记，不动名字与成员归属（那是 planRename / planMove 的事）。
+            expect(model.getConnection('c1')?.name).assertEqual('node-a');
+            expect(memberIds(model, 'subscription')).assertEqual('c1');
+        });
+
+        it('refreshes_derived_tags_on_a_content_update_and_writes_the_indexes_with_them', TestType.FUNCTION,
+            (): void => {
+                // R1（docs §3 不变量 2）：索引里的 tag 必须与算出它的那份正文同批落盘。
+                // Phase 1 这里只写正文一个文件，是因为那时索引里没有任何从正文派生的东西；现在有了。
+                const model = new ConfigModel(makeIdSequence());
+                // 先按索引读进一条"用户手加的 Manual + 旧派生"，再看换正文之后还剩什么。
+                model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":["c1"]}]'),
+                    undefined, connectionsIndexText(
+                        '[{"id":"c1","name":"node-a","tags":[{"type":"Manual","value":"home"},'
+                        + '{"type":"AddressFamily","value":"4"},{"type":"Protocol","value":"vmess"}],'
+                        + '"metadata":{}}]'));
+                expect(tagText(liveTags(model, 'c1'))).assertEqual('AddressFamily=4,Protocol=vmess,Manual=home');
+
+                const plan = model.planUpdateContent('c1', rootOf('trojan', '2001:db8::1', 443));
+                expect(plan.ok).assertTrue();
+                // 派生两条都换到新正文那份，manual 一个字没动（不变量 3）。
+                expect(tagText(liveTags(model, 'c1'))).assertEqual('AddressFamily=6,Protocol=trojan,Manual=home');
+                // 写计划三份，顺序就是 renderIndexRecords 那一份：正文 → connections.json → groups.json。
+                expect(writePaths(plan.changes))
+                    .assertEqual(`${connectionConfigPath('c1')},${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+                const indexText = writeWith(plan.changes, CONNECTIONS_INDEX_FILE);
+                expect(indexText !== undefined && indexText.includes('"value": "6"')).assertTrue();
+                expect(indexText !== undefined && indexText.includes('"value": "home"')).assertTrue();
+                expect(indexText !== undefined && indexText.includes('"value": "4"')).assertFalse();
+                expect(indexText !== undefined && indexText.includes('"protocol"')).assertFalse();
+
+                // 这份计划落到磁盘之后再读，拿到的就是新那份——不只是内存里对。
+                const reloaded = new ConfigModel(makeIdSequence());
+                reloaded.ingestRecords(writeWith(plan.changes, GROUPS_FILE), undefined, indexText);
+                expect(tagText(liveTags(reloaded, 'c1'))).assertEqual('AddressFamily=6,Protocol=trojan,Manual=home');
+
+                // 正文读不出端点的改动：派生清空，manual 留着（不是"保持旧派生值"）。
+                model.planUpdateContent('c1', JSON.parse('{"outbounds":[]}') as ConfigRoot);
+                expect(tagText(liveTags(model, 'c1'))).assertEqual('Manual=home');
+            });
 
         it('keeps_same_named_nodes_with_different_addresses_apart', TestType.FUNCTION, (): void => {
             // 线上真实形状：机场把同一个名字发两条，一条 address 是 IPv4、一条是 IPv6。
@@ -719,14 +1047,16 @@ export default function configModelTest() {
             expect(model.planRename('missing', 'x').ok).assertFalse();
         });
 
-        it('plans_only_the_connection_file_for_a_content_update', TestType.FUNCTION, (): void => {
+        it('refuses_a_content_update_or_an_add_for_things_that_do_not_exist', TestType.FUNCTION, (): void => {
             const model = seededModel();
             model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
-            const plan = model.planUpdateContent('c1', rootOf('vless', 'b.example', 8443));
-            // 改正文不带索引：Phase 1 的索引里没有从正文派生的东西（派生 tag 是 Phase 2 的 R1）。
-            expect(plan.ok).assertTrue();
-            expect(writePaths(plan.changes)).assertEqual(`${connectionConfigPath('c1')}`);
-            expect(model.planUpdateContent('missing', rootOf('vmess', 'h', 1)).ok).assertFalse();
+            // 改正文现在带索引（派生 tag 与正文同批落，见上一条 R1 用例
+            // `refreshes_derived_tags_on_a_content_update_and_writes_the_indexes_with_them`），
+            // 这里只钉"目标不存在就不许有任何写计划"：半份改动就是磁盘上多出一批没人引用的文件。
+            const plan = model.planUpdateContent('missing', rootOf('vmess', 'h', 1));
+            expect(plan.ok).assertFalse();
+            expect(plan.changes.writes.length).assertEqual(0);
+            expect(plan.changes.deletes.length).assertEqual(0);
 
             const unknownGroup = model.planAddConnection('no-such-group', 'x', rootOf('vmess', 'h', 1));
             expect(unknownGroup.ok).assertFalse();

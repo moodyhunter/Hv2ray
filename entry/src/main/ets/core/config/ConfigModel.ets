@@ -15,6 +15,13 @@
  * （plan* 返回的 writes / deletes）。落盘只在 core/config/ConfigManager.ets。这与
  * core/backup/ 的 Model/Store、core/vpnlaunch/ 的 Model/Launcher 是同一个切法。
  *
+ * 连接 tag（索引上的 `tags` 字段）在这一层分成两半：**词汇与数据规则**在 core/config/ConnectionTags.ts
+ * （界面也要用同一份，所以那必须是纯 .ts），**派生 tag 怎么从正文算**（`derivedTagsOf`）在这里——
+ * 它要复用的正是下面 `primaryEndpoint` / `addressFamily` 这两份私有判定（AGENTS.md §0.3 那条"只在一处"
+ * 的规矩不许开第三个现场，而把那两份导出给 ConnectionTags 会让两个模块互相 import）。两边靠
+ * `DERIVED_TAG_TYPES` / `DERIVED_TAG_SOURCES` 两份清单接上，用例
+ * every_declared_derived_type_is_produced_and_reported_as_derived 钉住它们不各自漂。
+ *
  * 这里允许 import Logger（以及经 ISerializable 传进来的 hilog）：本层"纯"的标准是**用例不用建
  * context、不用准备沙箱文件**，不是零系统 API——ISerializable 的日志按决定保持原样。
  * 格式与决策的用例在 entry/src/ohosTest/ets/test/ConfigModel.test.ets。
@@ -34,6 +41,8 @@ import { JsonObject } from './ConfigDefs';
 import { IGroup, IGroupSubscription, IImportedConnection, IImportSummary,
     DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID, emptyGroupSubscription, readGroupSubscription } from './ConfigRecords';
 import { Connection } from './Connection';
+import { IConnectionTag, IDerivedTagSource, isDerivedTagType, manualTagsOf, mergeTags, normalizeTags,
+    TAG_TYPE_ADDRESS_FAMILY, TAG_TYPE_PROTOCOL, TAG_VALUE_DOMAIN } from './ConnectionTags';
 import { WireGuardSettings } from './WgSettings';
 
 const TAG = 'config/ConfigModel';
@@ -70,6 +79,8 @@ class GroupsRecordRoot extends ISerializable {
         const arrayObj = Array.isArray(input['connections']) ? input['connections'] as object[] : [];
         for (let i = 0; i < arrayObj.length; i++) {
             const obj = arrayObj[i] as object;
+            // 与 ConnectionsIndexRoot 同一条读路：都是 new Connection() + Fill，所以那条索引上的
+            // `tags` 在这里也一样过 ConnectionTags.normalizeTags（归一化只有一份，见那个类的 doFill）。
             const conn = new Connection();
             conn.Fill(obj);
             this.connections.push(conn);
@@ -78,8 +89,11 @@ class GroupsRecordRoot extends ISerializable {
 }
 
 /**
- * connections.json 的顶层记录：连接索引（id / name / metadata，Phase 2 再加 tags）。
- * 正文不在这里，正文在 connections/<id>.json——索引只是"有哪些条连接、各叫什么名字"的那一层。
+ * connections.json 的顶层记录：连接索引（id / name / tags / metadata）。
+ * 正文不在这里，正文在 connections/<id>.json——索引只是"有哪些条连接、各叫什么名字、带哪些 tag"的那一层。
+ * `tags` 的读盘与归一化在 core/config/Connection.ets 的 doFill（它过 ConnectionTags.normalizeTags），
+ * 所以这份文件与下面那段 legacy 索引**走的是同一个归一化**：两份来源各写一套规则，半迁移状态下
+ * 同一个 id 就会有两个答案。
  */
 class ConnectionsIndexRoot extends ISerializable {
     connections: Connection[];
@@ -283,6 +297,10 @@ export function identityKeyOf(content: ConfigRoot): string {
 
 const FAMILY_IPV4 = 'IPv4';
 const FAMILY_IPV6 = 'IPv6';
+// addressFamily 的取值就是索引上那条 AddressFamily tag 的**值**（docs §4：'4' / '6' / 空串），
+// 不是界面文字。上面那两串是上一版族属标记的显示文字，下一包（界面改读 tag + 展示表）一起退役。
+const FAMILY_VALUE_IPV4 = '4';
+const FAMILY_VALUE_IPV6 = '6';
 const IPV4_PATTERN = /^(\d{1,3}\.){3}\d{1,3}$/;
 const IPV6_PATTERN = /^[0-9a-fA-F.:]+$/;
 
@@ -296,9 +314,13 @@ function bareAddress(address: string): string {
 }
 
 /**
- * address 属于哪一族：FAMILY_IPV4 / FAMILY_IPV6 / 空串（域名或读不出的写法）。
+ * address 属于哪一族：FAMILY_VALUE_IPV4('4') / FAMILY_VALUE_IPV6('6') / 空串（域名或读不出的写法）。
  * 只有字面量 IP 才给族属：域名里出现数字（"1.2.3.4.example"）不算，所以 IPv4 那一支
  * 还要把每段过一遍 ≤255。这一层判不出"这个域名解析到 v4 还是 v6"，那是 DNS 的事。
+ *
+ * 空串在这里只表示"这串 address 不是字面量 IP"，**不表示"端点读不出来"**——那是上一层
+ * （addressFamilyValueOf）的事，它据此把 'domain' 和"没有这条 tag"分开。上一版把两件事都压成空串，
+ * 是因为界面上都是"不显示"；docs D8 之后 'domain' 是有值但展示表里关掉，所以必须分得开。
  */
 function addressFamily(address: string): string {
     const bare = bareAddress(address);
@@ -308,8 +330,8 @@ function addressFamily(address: string): string {
     const hexGroups = bare.split(':');
     if (hexGroups.length > 1) {
         // 真正的 IPv6 字面量至少带两个 ':'（"::1" 也是）；只带一个的更像是把 "1.2.3.4:443"
-        // 整段写进 address 那种手滑，不能算 v6——标不出就留空，留空比贴一个错的族属好。
-        return hexGroups.length >= 3 && IPV6_PATTERN.test(bare) ? FAMILY_IPV6 : '';
+        // 整段写进 address 那种手滑，不能算 v6——标不出就退成 'domain'，贴一个错的族属比不贴更坏。
+        return hexGroups.length >= 3 && IPV6_PATTERN.test(bare) ? FAMILY_VALUE_IPV6 : '';
     }
     if (!IPV4_PATTERN.test(bare)) {
         return '';
@@ -319,23 +341,89 @@ function addressFamily(address: string): string {
             return '';
         }
     }
-    return FAMILY_IPV4;
+    return FAMILY_VALUE_IPV4;
+}
+
+/**
+ * 主出站那条 AddressFamily tag 的值：'4' / '6' / 'domain'。
+ * 空串 = **这一条不打**：正文里连端点都读不出来（缺 outbounds / settings / port）。
+ * 有 address 但不是字面量 IP（域名、写坏的 IP）才是 'domain'——这一层判不出它解析到哪一族。
+ * 判定完全复用 primaryEndpoint + addressFamily："端点怎么取"和"什么算字面量 IP"各只有一份。
+ */
+function addressFamilyValueOf(content: ConfigRoot): string {
+    const endpoint = primaryEndpoint(content);
+    if (endpoint === undefined) {
+        return '';
+    }
+    const family = addressFamily(endpoint.address);
+    return family.length === 0 ? TAG_VALUE_DOMAIN : family;
+}
+
+/** 主出站的协议名，原样（vmess / vless / shadowsocks / …）。端点读不出来 → 空串，不打这条 tag。 */
+function protocolValueOf(content: ConfigRoot): string {
+    const endpoint = primaryEndpoint(content);
+    return endpoint === undefined ? '' : endpoint.protocol;
+}
+
+/**
+ * 派生 tag 的注册表——**扩展一个派生类型就是在这里加一行**（外加 ConnectionTags 里
+ * TAG_TYPE_ORDER / DERIVED_TAG_TYPES 各一行；两份清单不同步会被
+ * every_declared_derived_type_is_produced_and_reported_as_derived 那条用例抓到）。放在这个文件而不是
+ * ConnectionTags.ts 的理由见文件头：取值要用 primaryEndpoint / addressFamily，而那两处判定不许有第二个现场。
+ * 取值返回空串就是"这条说不出"。
+ */
+const DERIVED_TAG_SOURCES: IDerivedTagSource[] = [
+    { type: TAG_TYPE_ADDRESS_FAMILY, valueOf: addressFamilyValueOf },
+    { type: TAG_TYPE_PROTOCOL, valueOf: protocolValueOf }
+];
+
+/**
+ * 这份正文算得出的派生 tag（顺序与去重已经过 normalizeTags）。没有正文（undefined）、或者端点读不出，
+ * 相应那几条就是**没有**而不是"空值"——索引上不留没信息的条目（docs §4）。
+ * 只有这里列出的类型是派生的：`isDerivedTagType` 为假的 type 一律当用户可编辑的 tag，
+ * 刷新派生时原样保留（见 applyContentTags）。
+ */
+export function derivedTagsOf(content: ConfigRoot | undefined): IConnectionTag[] {
+    if (content === undefined) {
+        return [];
+    }
+    const derived: IConnectionTag[] = [];
+    for (const source of DERIVED_TAG_SOURCES) {
+        if (!isDerivedTagType(source.type)) {
+            // 注册表里有、词汇表里没有：这条会被当 manual 写进索引，用户就能把它改掉。出声，不静默。
+            Logger.Warn(TAG, `derived tag source '${source.type}' is missing from DERIVED_TAG_TYPES`);
+        }
+        const value = source.valueOf(content);
+        if (value.length === 0) {
+            continue;
+        }
+        derived.push({ type: source.type, value: value });
+    }
+    return normalizeTags(derived);
 }
 
 /**
  * 这条连接在主出站上写的是哪一族地址：FAMILY_IPV4 / FAMILY_IPV6 / 空串（界面上留空）。
  *
- * 空串就是"标不出"，两种原因都算：address 是域名或写坏的 IP（那是 DNS 的事，这一层不猜），
- * 或者正文里连端点都读不出来（缺 outbounds / settings / port）。没有正文（undefined）同样是空串。
- * 判定完全复用 primaryEndpoint + addressFamily——"端点怎么取"和"什么算字面量 IP"各只有一份，
- * 在这里再写一遍就是新的不同源。
+ * **这是上一版族属标记的最后一层**：本包之后界面改读索引上的 AddressFamily tag（docs D5/D7/D8），
+ * 这个函数与 ConfigManager 那套缓存一起退役，所以现在只做一次映射：把 tag 的值（'4' / '6'，见
+ * addressFamilyValueOf）换成那两串界面文字，不在这儿再判一遍 IP。
+ *
+ * 空串就是"界面上不显示"，三种原因都算：address 是域名或写坏的 IP（'domain' 那一支——旧那套里没有
+ * 第三种值，展示表也把它关掉），正文里连端点都读不出来，或者没有正文（undefined）。
  */
 export function endpointFamilyOf(content: ConfigRoot | undefined): string {
     if (content === undefined) {
         return '';
     }
-    const endpoint = primaryEndpoint(content);
-    return endpoint === undefined ? '' : addressFamily(endpoint.address);
+    const value = addressFamilyValueOf(content);
+    if (value === FAMILY_VALUE_IPV4) {
+        return FAMILY_IPV4;
+    }
+    if (value === FAMILY_VALUE_IPV6) {
+        return FAMILY_IPV6;
+    }
+    return '';
 }
 
 /**
@@ -415,6 +503,10 @@ export class ConfigModel {
      *     而且下次 saveConfigurations 就把合并后的那一份整体写到新文件里。
      * 插入顺序是"connections.json 的顺序 + 只存在于 legacy 的那几条"：渲染时按 Map 的插入顺序落盘，
      * 所以读—写往返不会把索引打乱。
+     *
+     * `tags` 在这里**不需要也没有**再处理一遍：两条来源造索引条目走的是同一条读路（两个 Root 的 doFill
+     * 都是 `new Connection()` + `Fill`），归一化在 Connection.doFill → ConnectionTags.normalizeTags 里做，
+     * 只有一份。在这层再补一次就是第三个现场——那种写法下一眼看不出"legacy 那条到底归没归过"。
      */
     public ingestRecords(groupsText: string | undefined, settingsText: string | undefined,
         connectionsText: string | undefined): void {
@@ -544,7 +636,7 @@ export class ConfigModel {
             Logger.Error(TAG, `group ${groupId} does not exist`);
             return { ok: false, changes: noChanges() };
         }
-        const conn = this.insertConnection(group, connectionName);
+        const conn = this.insertConnection(group, connectionName, content);
         const writes: IBackupFileEntry[] = [this.renderConnectionRecord(conn.id, content)];
         this.appendIndexRecords(writes);
         return {
@@ -690,6 +782,9 @@ export class ConfigModel {
      * 但决策层不该自己去取时钟——那会让每个用例都依赖运行时刻。目标组带订阅地址时把
      * subscription.updatedAt 推进到它；普通组不受影响。本期只有界面读这个值（显示"上次更新于"），
      * 没有自动刷新，所以不存 updateInterval——存了不用就是 Qv2ray 那个没有任何写入点的 importSource。
+     *
+     * 两条分支（复用 / 新建）都刷派生 tag：这一批本来就要重写这些连接的正文，标记不在同一批里换，
+     * 磁盘上留下的就是旧正文对应的值（docs §3 不变量 2）。manual 一条都不动——订阅源不知道用户手加了什么。
      */
     public planImport(groupId: string, entries: IImportedConnection[],
         existingContents: Map<string, ConfigRoot>, importedAt: number): IImportPlan {
@@ -733,13 +828,15 @@ export class ConfigModel {
             if (existing !== undefined) {
                 // 订阅里节点会改名，也常换 IP；两种情况都保留同一条连接
                 existing.name = entry.name;
+                // 复用分支同样要刷派生 tag：这条连接的正文这一次也被重写，标记不跟着换就是过期值。
+                this.applyContentTags(existing, entry.content);
                 writes.push(this.renderConnectionRecord(existing.id, entry.content));
                 planned.set(existing.id, entry.content);
                 claimed.set(existing.id, probeKey);
                 summary.updated += 1;
                 continue;
             }
-            const conn = this.insertConnection(group, entry.name);
+            const conn = this.insertConnection(group, entry.name, entry.content);
             writes.push(this.renderConnectionRecord(conn.id, entry.content));
             planned.set(conn.id, entry.content);
             claimed.set(conn.id, probeKey);
@@ -817,24 +914,52 @@ export class ConfigModel {
         return { ok: true, changes: { writes: this.renderIndexRecords(), deletes: [] } };
     }
 
+    /**
+     * 改正文。写计划从这一版起是**三份**：`connections/<id>.json` → `connections.json` → `groups.json`。
+     *
+     * Phase 1 这里特意只写正文一个文件——那时索引里没有一样是从正文派生出来的东西。现在有了：
+     * 派生 tag 就存在 connections.json 的条目上，**必须与算出它的那份正文同批落盘**
+     * （docs §3 不变量 2）。少了索引那两份，磁盘上留着的就是旧正文对应的标记，下次冷启动读回来
+     * 界面上就是一个过期标记——比不显示更难归因。groups.json 一起带不是这里新增了改动，
+     * 而是 renderIndexRecords 那条"两份索引必须同批写"的规则（漏一处就是半迁移状态）。
+     */
     public planUpdateContent(connId: string, content: ConfigRoot): IOperationPlan {
-        if (!this.connections.has(connId)) {
+        const conn = this.connections.get(connId);
+        if (conn === undefined) {
             Logger.Error(TAG, `cannot update content of unknown connection ${connId}`);
             return { ok: false, changes: noChanges() };
         }
-        return { ok: true, changes: { writes: [this.renderConnectionRecord(connId, content)], deletes: [] } };
+        this.applyContentTags(conn, content);
+        const writes: IBackupFileEntry[] = [this.renderConnectionRecord(connId, content)];
+        this.appendIndexRecords(writes);
+        return { ok: true, changes: { writes: writes, deletes: [] } };
     }
 
     // ---------------------------------------------------------------- 内部
 
-    /** 只改内存和索引实例；连接正文由调用方放进 writes——两份索引各只写一次。 */
-    private insertConnection(group: IGroup, connectionName: string): Connection {
+    /**
+     * 只改内存和索引实例；连接正文由调用方放进 writes——两份索引各只写一次。
+     * `content` 是这条连接即将落盘的正文：新建路径**必须**同时把它交给这里，否则索引里那条就是
+     * 没有派生 tag 的记录（要补只能靠下一次读盘）。派生 tag 因此不需要每个调用点记得刷一次。
+     */
+    private insertConnection(group: IGroup, connectionName: string, content: ConfigRoot | undefined): Connection {
         const conn = new Connection();
         conn.id = this.makeId();
         conn.name = connectionName;
+        this.applyContentTags(conn, content);
         this.connections.set(conn.id, conn);
         group.connections.push(conn.id);
         return conn;
+    }
+
+    /**
+     * R1（docs §3 不变量 2/3）：正文换了，就把这条连接的派生 tag 换成按新正文算出来的那份，
+     * manual（含磁盘上读回来的未知 type）一条都不动——`mergeTags` 只丢派生类型的旧值。
+     * 写它的时机只有"同一次操作同时产出新正文"这一条：界面改 manual 走 planSetTags（下一包），
+     * 备份还原不重算派生值。内存实例先更新，索引由调用方经 appendIndexRecords 带进**同一份**写计划。
+     */
+    private applyContentTags(conn: Connection, content: ConfigRoot | undefined): void {
+        conn.tags = mergeTags(manualTagsOf(conn.tags), derivedTagsOf(content));
     }
 
     /**

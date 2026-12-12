@@ -54,6 +54,22 @@ function sampleConfig(): object {
     return config;
 }
 
+/**
+ * 一条 tag：`{ type, value }` 都是字符串。备份层把它当不透明结构（不 import 配置层类型），
+ * 契约写在 IBackupConnection.tags 的注释里：字段名 `tags`、元素字段 `type` / `value`，
+ * 类型定义在 core/config/ConnectionTags.ts，配置层必须与这里一致。
+ */
+function tagOf(type: string, value: string): object {
+    const tag: object = new Object();
+    tag['type'] = type;
+    tag['value'] = value;
+    return tag;
+}
+
+function sampleTags(): object[] {
+    return [tagOf('AddressFamily', '4'), tagOf('Manual', 'vip')];
+}
+
 function sampleAppVersion(): IBackupAppVersion {
     return { code: 1000000, name: '1.0.0' };
 }
@@ -64,7 +80,8 @@ function sampleSnapshot(): IBackupSnapshot {
             { id: 'default', name: 'Default', connections: ['c1'] },
             { id: 'subscription', name: 'Subscription', connections: [] }
         ],
-        connections: [{ id: 'c1', name: 'node-a', metadata: sampleMetadata(), config: sampleConfig() }],
+        connections: [{ id: 'c1', name: 'node-a', metadata: sampleMetadata(), tags: sampleTags(),
+            config: sampleConfig() }],
         settings: sampleSettings()
     };
 }
@@ -133,6 +150,13 @@ export default function backupModelTest() {
             // 不认识的字段也要原样带回来：备份不该丢用户数据。
             const metadata = envelope.snapshot.connections[0].metadata as Record<string, string>;
             expect(metadata['subscription']).assertEqual('https://example.test/sub');
+            // tags 与 metadata 一样属于索引条目：信封解码后必须还在（parseSnapshotParts 是重建对象）。
+            const tags = envelope.snapshot.connections[0].tags;
+            expect(tags.length).assertEqual(2);
+            expect((tags[0] as Record<string, string>)['type']).assertEqual('AddressFamily');
+            expect((tags[0] as Record<string, string>)['value']).assertEqual('4');
+            expect((tags[1] as Record<string, string>)['type']).assertEqual('Manual');
+            expect((tags[1] as Record<string, string>)['value']).assertEqual('vip');
             const settings = envelope.snapshot.settings as Record<string, number>;
             expect(settings['mtu']).assertEqual(1420);
             // 连接配置内联在 connections[] 里，解码后必须还在，
@@ -397,7 +421,7 @@ export default function backupModelTest() {
         it('does_not_write_a_config_file_for_a_connection_without_one', TestType.FUNCTION, (): void => {
             const snapshot = emptyBackupSnapshot();
             snapshot.groups.push({ id: 'default', name: 'Default', connections: ['c1'] });
-            snapshot.connections.push({ id: 'c1', name: 'node-a', metadata: new Object() });
+            snapshot.connections.push({ id: 'c1', name: 'node-a', metadata: new Object(), tags: [] });
 
             // 没有正文文件也照样写索引：索引是"这条连接存在"的唯一依据，缺了它那条连接就没了。
             expect(renderBackupConfigFiles(snapshot).length).assertEqual(3);
@@ -603,6 +627,111 @@ export default function backupModelTest() {
             // 顶层那份连接索引与正文目录只差一个字符：前缀判定带斜杠，所以它不会被当成某条连接的正文。
             // 两处名字改任一处都要记得另一个的判定还成立（BackupModel 里那两个常量是挨着定义的）。
             expect(connectionIdOfConfigPath(CONNECTIONS_INDEX_FILE) === undefined).assertTrue();
+        });
+    });
+
+    /**
+     * 连接索引条目上的 tags 在备份链上的搬运（docs/plan-connection-index-and-tags.md §7 P2-3）。
+     * 备份层不 import 配置层的 IConnectionTag，也不做归一化（去重/排序/空值丢弃归 normalizeTags）；
+     * 这里钉的是"两个方向都不丢、坏数据不抛"：配置目录或信封 → 快照 → 摊回配置文件。
+     */
+    describe('connectionTagsCarryTest', () => {
+        it('carries_tags_when_rebuilding_index_entries', TestType.FUNCTION, (): void => {
+            // 新格式：tags 在 connections.json 的条目里。不显式读出来，还原后用户的 tag 就静默没了
+            // （AGENTS.md §0.3 / docs §3 不变量 5——与组的 subscription 槽是同一条坑）。
+            const groups = parseOf(groupsOnlyContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1"] }]'));
+            const index = parseOf(indexFileContent(
+                '[{ "id": "c1", "name": "node-a", "metadata": {},'
+                + ' "tags": [{ "type": "AddressFamily", "value": "4" }, { "type": "Manual", "value": "vip" }] }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, index, issues);
+
+            expect(issues.length).assertEqual(0);
+            const tags = snapshot.connections[0].tags;
+            expect(tags.length).assertEqual(2);
+            expect((tags[0] as Record<string, string>)['type']).assertEqual('AddressFamily');
+            expect((tags[0] as Record<string, string>)['value']).assertEqual('4');
+            expect((tags[1] as Record<string, string>)['type']).assertEqual('Manual');
+            expect((tags[1] as Record<string, string>)['value']).assertEqual('vip');
+
+            // 老格式（索引内联在 groups.json 里）同样带着 tags 时也要读出来——两条来源走的是同一个循环。
+            const legacy = parseOf(groupsFileContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1"] }]',
+                '[{ "id": "c1", "name": "node-a", "metadata": {},'
+                + ' "tags": [{ "type": "Protocol", "value": "vmess" }] }]'));
+            const fromLegacy = parseSnapshotParts(legacy, undefined, []);
+            expect(fromLegacy.connections[0].tags.length).assertEqual(1);
+            expect((fromLegacy.connections[0].tags[0] as Record<string, string>)['type']).assertEqual('Protocol');
+        });
+
+        it('writes_tags_back_into_the_index_file_verbatim', TestType.FUNCTION, (): void => {
+            const files = renderBackupConfigFiles(sampleSnapshot());
+            let indexContent = '';
+            for (const file of files) {
+                if (file.path === CONNECTIONS_INDEX_FILE) {
+                    indexContent = file.content;
+                }
+            }
+            const entries = (JSON.parse(indexContent) as Record<string, Object>)['connections'] as object[];
+            const tags = entries[0]['tags'] as object[];
+            // 一字不少：同样的项、同样的顺序、同样的字段值——备份不把自己的"理解"写回磁盘。
+            expect(JSON.stringify(tags)).assertEqual(JSON.stringify(sampleTags()));
+        });
+
+        it('keeps_tags_through_collect_and_render', TestType.FUNCTION, (): void => {
+            // 端到端：配置目录摊出来的文件 → collectBackupSnapshot → renderBackupConfigFiles → 再落盘。
+            // 两个方向都得带上 tags，缺一半就是"还原后标记没了"。
+            const sourceTags = '[{ "type": "AddressFamily", "value": "6" }, { "type": "Protocol", "value": "vless" }]';
+            const collected = collectBackupSnapshot([
+                fileEntry(GROUPS_FILE, groupsOnlyContent(
+                    '[{ "id": "default", "name": "Default", "connections": ["c1"] }]')),
+                fileEntry(CONNECTIONS_INDEX_FILE, indexFileContent(
+                    '[{ "id": "c1", "name": "node-a", "metadata": {}, "tags": ' + sourceTags + ' }]')),
+                fileEntry(connectionConfigPath('c1'), '{ "remarks": "node-a" }')
+            ]);
+            expect(collected.issues.length).assertEqual(0);
+            expect(JSON.stringify(collected.snapshot.connections[0].tags))
+                .assertEqual(JSON.stringify(JSON.parse(sourceTags)));
+
+            const indexFile = renderBackupConfigFiles(collected.snapshot)
+                .find((file): boolean => file.path === CONNECTIONS_INDEX_FILE);
+            expect(indexFile !== undefined).assertTrue();
+            if (indexFile === undefined) {
+                return;
+            }
+            const entries = (JSON.parse(indexFile.content) as Record<string, Object>)['connections'] as object[];
+            expect(JSON.stringify(entries[0]['tags'])).assertEqual(JSON.stringify(JSON.parse(sourceTags)));
+        });
+
+        it('tolerates_bad_or_missing_tags_without_throwing', TestType.FUNCTION, (): void => {
+            // tags 坏只坏它自己：条目照常保留、不新增 issue；非法项逐条丢弃（docs §3 不变量 5 的边界，
+            // 归一化与报错都不归备份层管）。
+            const groups = parseOf(groupsOnlyContent(
+                '[{ "id": "default", "name": "Default", "connections": ["c1", "c2", "c3", "c4"] }]'));
+            const index = parseOf(indexFileContent(
+                '[{ "id": "c1", "name": "node-1", "metadata": {}, "tags": "not a list" },'
+                + ' { "id": "c2", "name": "node-2", "metadata": {},'
+                + '   "tags": [7, { "type": 7, "value": "4" }, { "type": "Manual", "value": null },'
+                + '   { "type": "Protocol", "value": "vmess" }] },'
+                + ' { "id": "c3", "name": "node-3", "metadata": {} },'
+                + ' { "id": "c4", "name": "node-4", "metadata": {}, "tags": [null] }]'));
+            const issues: IBackupIssue[] = [];
+            const snapshot = parseSnapshotParts(groups, index, issues);
+
+            expect(issues.length).assertEqual(0);
+            expect(snapshot.connections.length).assertEqual(4);
+            // 不是数组 → 空数组。
+            expect(snapshot.connections[0].tags.length).assertEqual(0);
+            // 非对象的项、type 不是字符串、value 是 null 的项丢掉；合法的项原样保留。
+            expect(snapshot.connections[1].tags.length).assertEqual(1);
+            const kept = snapshot.connections[1].tags[0] as Record<string, string>;
+            expect(kept['type']).assertEqual('Protocol');
+            expect(kept['value']).assertEqual('vmess');
+            // 没有 tags 字段（老备份、老配置就是这个形状）→ 空数组，不是错误。
+            expect(snapshot.connections[2].tags.length).assertEqual(0);
+            // 项是 null → 丢弃，不抛。
+            expect(snapshot.connections[3].tags.length).assertEqual(0);
         });
     });
 

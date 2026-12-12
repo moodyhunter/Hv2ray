@@ -90,10 +90,15 @@ function groupsOnlyFixture(connectionId: string): string {
     return '{ "groups": [{ "id": "default", "name": "Default", "connections": ["' + connectionId + '"] }] }';
 }
 
-/** 新格式的连接索引：单独一份 connections.json（与目录 connections/ 只差一个字符）。 */
+/**
+ * 新格式的连接索引：单独一份 connections.json（与目录 connections/ 只差一个字符）。
+ * 条目带 tags（{ type, value }，类型定义在 core/config/ConnectionTags.ts）：备份层不认识那个类型，
+ * 但必须原样搬——fixture 里的这两条就是"落在磁盘上的用户数据"，任何一环丢了都算丢用户数据。
+ */
 function indexFixture(connectionId: string): string {
     return '{ "connections": [{ "id": "' + connectionId + '", "name": "node-a",'
-        + ' "metadata": { "subscription": "https://example.test/sub" } }] }';
+        + ' "metadata": { "subscription": "https://example.test/sub" },'
+        + ' "tags": [{ "type": "AddressFamily", "value": "4" }, { "type": "Manual", "value": "vip" }] }] }';
 }
 
 /** 这一版 ConfigModel 落盘的形状，也是备份必须原样收走的形状。 */
@@ -185,6 +190,13 @@ export default function backupStoreTest() {
                 if (config !== undefined) {
                     expect((config as Record<string, string>)['server']).assertEqual('example.test');
                 }
+                // tags 是索引条目的一部分：配置目录 → 快照这个方向必须原样收走（备份层不认识它的类型）。
+                const tags = collected.snapshot.connections[0].tags;
+                expect(tags.length).assertEqual(2);
+                expect((tags[0] as Record<string, string>)['type']).assertEqual('AddressFamily');
+                expect((tags[0] as Record<string, string>)['value']).assertEqual('4');
+                expect((tags[1] as Record<string, string>)['type']).assertEqual('Manual');
+                expect((tags[1] as Record<string, string>)['value']).assertEqual('vip');
                 done();
             });
 
@@ -263,6 +275,38 @@ export default function backupStoreTest() {
                 expect(restored.issues.length).assertEqual(0);
                 expect(restored.snapshot.groups[0].connections[0]).assertEqual('c1');
                 expect(restored.snapshot.connections[0].config !== undefined).assertTrue();
+                done();
+            });
+
+        it('keeps_connection_tags_through_the_real_snapshot_and_repair', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // tags 走一遍真实磁盘：connections.json（带 tags）→ 收进 backup.json（collect 那半）→
+                // repair 用 renderBackupConfigFiles 摊回来（写回那半）。两头任何一头不显式搬运，
+                // 用户的 tag 就在这条链上静默消失（docs §3 不变量 5 点名的坑）。
+                await resetScratch();
+                await seedConfigDir();
+                await writeConsolidatedBackup(scratchDir);
+                await fs.unlink(pathOf(GROUPS_FILE));
+                await fs.unlink(pathOf(CONNECTIONS_INDEX_FILE));
+
+                const outcome = await restoreSystemBackup(scratchDir, OLD_APP);
+                expect(outcome.plan.action).assertEqual(BackupRestoreAction.Repair);
+                expect(outcome.applied).assertTrue();
+                expect(exists(CONNECTIONS_INDEX_FILE)).assertTrue();
+
+                const indexText = await readFullFile(pathOf(CONNECTIONS_INDEX_FILE));
+                expect(indexText !== undefined).assertTrue();
+                if (indexText === undefined) {
+                    done();
+                    return;
+                }
+                const entries = (JSON.parse(indexText) as Record<string, Object>)['connections'] as object[];
+                const tags = entries[0]['tags'] as object[];
+                expect(tags.length).assertEqual(2);
+                expect((tags[0] as Record<string, string>)['type']).assertEqual('AddressFamily');
+                expect((tags[0] as Record<string, string>)['value']).assertEqual('4');
+                expect((tags[1] as Record<string, string>)['type']).assertEqual('Manual');
+                expect((tags[1] as Record<string, string>)['value']).assertEqual('vip');
                 done();
             });
 
