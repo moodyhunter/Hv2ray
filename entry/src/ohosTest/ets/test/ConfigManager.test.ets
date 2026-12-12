@@ -4,8 +4,9 @@
  * 配置落盘层（core/config/ConfigManager.ets）的真机（Instrument）用例。
  *
  * 这一层的契约只有碰文件才成立：先删后写、写失败只回布尔、删除失败不影响布尔、
- * loadConfigurations 不通知而 reloadConfigurations 通知、settings.json 只在写成功之后才推进内存、
- * 以及任何一次改动落到磁盘之后不留"索引指向不存在的正文"或"正文不被任何索引引用"。
+ * loadConfigurations 不通知而 reloadConfigurations 通知、settings.json（`wireguard` + `startup` 两段）
+ * 只在写成功之后才推进内存、存一段不许抹掉另一段、以及任何一次改动落到磁盘之后不留
+ * "索引指向不存在的正文"或"正文不被任何索引引用"。
  * 连接索引拆成独立的 connections.json 之后，只有磁盘才测得出的部分多了三件：**老格式（索引内联在
  * groups.json 里）经 load → save 这两步迁到两份文件且索引一条不丢**（迁移没有独立的执行点，
  * 读侧的回退通道就是它）、两份都在时以 connections.json 为准、坏一份不带崩另一份。
@@ -29,7 +30,9 @@ import {
     IGroupCreateResult
 } from '../../../main/ets/core/config/ConfigManager';
 import { DEFAULT_GROUP_ID, IGroup, IImportedConnection, SUBSCRIPTION_GROUP_ID } from '../../../main/ets/core/config/ConfigRecords';
+import { StartupSettings } from '../../../main/ets/core/config/StartupSettings';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
+import { AutoConnectPolicy, LaunchMode, StartupModePreference } from '../../../main/ets/core/vpnlaunch/LaunchModel';
 import {
     BackupIssueCode,
     CONNECTIONS_DIR,
@@ -354,23 +357,166 @@ export default function configManagerTest() {
                 done();
             });
 
+        it('migrates_a_flat_settings_json_on_cold_start', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // settings.json 老形状（顶层直接是那七个字段、没有 wireguard 这个键）→ 新形状。
+                // 与 groups.json 那段 legacy 索引同一条手法：没有独立的迁移器，
+                // 冷启动的 load → save 这两步就是执行点（IIngestFlags.settingsShapeOutdated）。
+                //
+                // **夹具刻意让两份索引都不需要迁移**（都是新形状、没有 legacy 段、两个兜底组都在），
+                // 所以这一次回写只可能由 settingsShapeOutdated 触发——两份索引上的标记还在，
+                // 那正是"只改该改的那一份"的证据。少了这个隔离，下面任何一句都会被
+                // "索引本来就要重写"糊过去。
+                await writeTextFile('{"marker":"cm-it-flat","privateKey":"cm-it-wg",'
+                    + '"peerPublicKey":"cm-it-pub","peerEndpoint":"wg.example:51820",'
+                    + '"localIp":"192.168.160.3","mtu":1350,"keepaliveInterval":30,'
+                    + '"routes":["100.64.0.0/10","192.168.160.0/24"]}', configPath(SETTINGS_FILE));
+                await writeTextFile('{"marker":"cm-it-untouched","groups":[{"id":"default",'
+                    + '"name":"Default","connections":[]},'
+                    + '{"id":"subscription","name":"Subscription","connections":[]}]}', configPath(GROUPS_FILE));
+                await writeTextFile('{"marker":"cm-it-untouched","connections":[]}',
+                    configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+
+                // 读侧：老形状照样读得出来（回退通道），七个字段一个不丢。
+                expect(ConfigManager.wireGuard.privateKey).assertEqual('cm-it-wg');
+                expect(ConfigManager.wireGuard.mtu).assertEqual(1350);
+                expect(ConfigManager.wireGuard.keepaliveInterval).assertEqual(30);
+                expect(ConfigManager.wireGuard.routes.join(',')).assertEqual('100.64.0.0/10,192.168.160.0/24');
+                // 没有 startup 那一段就是内置默认值，不是错误。
+                expect(ConfigManager.startup.autoConnect).assertEqual(AutoConnectPolicy.None);
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('');
+
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                const text = await readConfigText(SETTINGS_FILE);
+                // 写出去的是新形状：两段都在，而且**内容是从老文件搬过来的**，不是默认值。
+                expect(text.includes('"marker"')).assertFalse();
+                expect(text.includes('\n  "wireguard": {')).assertTrue();
+                expect(text.includes('\n  "startup": {')).assertTrue();
+                expect(text.includes('"privateKey": "cm-it-wg"')).assertTrue();
+                expect(text.includes('"peerPublicKey": "cm-it-pub"')).assertTrue();
+                expect(text.includes('"peerEndpoint": "wg.example:51820"')).assertTrue();
+                expect(text.includes('"localIp": "192.168.160.3"')).assertTrue();
+                expect(text.includes('"mtu": 1350')).assertTrue();
+                expect(text.includes('"keepaliveInterval": 30')).assertTrue();
+                expect(text.includes('"100.64.0.0/10"')).assertTrue();
+                expect(text.includes('"192.168.160.0/24"')).assertTrue();
+                // startup 那一段是新加的，写出来的是默认值——"没有上次"必须写成明确的空值。
+                expect(text.includes('"lastConnectionId": ""')).assertTrue();
+                expect(text.includes('"lastMode": ""')).assertTrue();
+                // 只动了该动的那一份：两份索引没被拖进这一次写。
+                expect((await readConfigText(GROUPS_FILE)).includes('"marker":"cm-it-untouched"')).assertTrue();
+                expect((await readConfigText(CONNECTIONS_INDEX_FILE)).includes('"marker":"cm-it-untouched"'))
+                    .assertTrue();
+
+                // 换一次进程读回来还是同一份：迁移只改形状，不改语义。
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.wireGuard.privateKey).assertEqual('cm-it-wg');
+                expect(ConfigManager.wireGuard.peerEndpoint).assertEqual('wg.example:51820');
+                expect(ConfigManager.wireGuard.mtu).assertEqual(1350);
+                expect(ConfigManager.wireGuard.routes.length).assertEqual(2);
+                done();
+            });
+
+        it('leaves_a_new_shape_settings_json_untouched', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 守卫的另一半：三份文件都已经是新形状时，saveConfigurations 一个字节都不写。
+                // 这一条与 migrates_a_flat_settings_json 合起来才成立——只钉前者挡不住
+                // "settingsShapeOutdated 写反了，每次启动都重写"（那等于把截断窗口从
+                // "迁移那一次"退回"每次启动"，正是这两条守卫本来要省掉的东西）。
+                await writeTextFile('{"marker":"cm-it-untouched","wireguard":{"privateKey":"cm-it-wg",'
+                    + '"mtu":1350,"routes":["100.64.0.0/10"]},'
+                    + '"startup":{"autoConnect":"last","fixedConnectionId":"cm-it-fixed",'
+                    + '"mode":"wgOnly","lastConnectionId":"cm-it-a","lastMode":"full"}}',
+                    configPath(SETTINGS_FILE));
+                await writeTextFile('{"marker":"cm-it-untouched","groups":[{"id":"default",'
+                    + '"name":"Default","connections":["cm-it-keep"]},'
+                    + '{"id":"subscription","name":"Subscription","connections":[]}]}', configPath(GROUPS_FILE));
+                await writeTextFile('{"marker":"cm-it-untouched","connections":[{"id":"cm-it-keep",'
+                    + '"name":"cm-it-kept","metadata":{}}]}', configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.wireGuard.mtu).assertEqual(1350);
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-a');
+
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                // 三份的标记都还在：谁都没被重写（渲染器写不出 "marker" 这个键）。
+                expect((await readConfigText(SETTINGS_FILE)).includes('"marker":"cm-it-untouched"'))
+                    .assertTrue();
+                expect((await readConfigText(GROUPS_FILE)).includes('"marker":"cm-it-untouched"')).assertTrue();
+                expect((await readConfigText(CONNECTIONS_INDEX_FILE)).includes('"marker":"cm-it-untouched"'))
+                    .assertTrue();
+                done();
+            });
+
+        it('when_loaded_waits_for_a_load_that_is_still_running', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // whenLoaded() 钉的是"**它不是空操作**"这一件事，而它的失败模式是全静默的：
+                // 那个方法在"没有正在跑的 load"时立刻返回，所以它一旦退化成永远立刻返回，
+                // 调用方（pages/Home.ets 的 aboutToAppear）读到的就是 ConfigModel 构造出来的
+                // 默认值——自动连接从此永不生效、列表空白，而不抛、不报错、日志里没有一行不同。
+                // 唯一的症状要用户自己发现，所以这里必须有一条用例挡住它。
+                //
+                // **顺序是关键**：先让内存停在"没有这条组"的状态，再把那份组写到磁盘上。
+                // 反过来写（先摆文件再 reload 一次）会让夹具在读的时候就被吃进内存，
+                // 于是"whenLoaded 之后读得到它"变成永远为真，这条用例就白写了。
+                pointBackToConfigDir();
+                await ConfigManager.reloadConfigurations();
+                expect(groupById('cm-it-wl')).assertUndefined();
+
+                // 磁盘上多一份组，内存里还没有。
+                await writeTextFile('{"groups":[{"id":"default","name":"Default","connections":[]},'
+                    + '{"id":"cm-it-wl","name":"Waited For It","connections":[]}]}', configPath(GROUPS_FILE));
+
+                // **不 await**：这一句是整条用例的支点，await 了就等于替 whenLoaded 把活干了
+                // （那它无论实现对不对都会绿）。它同步设好 ConfigManager 里那个"正在跑"的
+                // promise——这正是 EntryAbility 那一侧必须遵守的不变量，理由写在
+                // entryability/EntryAbility.ets 的注释与 ConfigManager.loadConfigurations 里。
+                void ConfigManager.loadConfigurations();
+                await ConfigManager.whenLoaded();
+
+                // whenLoaded 回来之后，那次 load 的结果必须已经在内存里了。
+                expect(ConfigManager.allGroups.size > 0).assertTrue();
+                expect(groupById('cm-it-wl')?.name).assertEqual('Waited For It');
+
+                // 再等一次必须幂等（已经跑完了就立刻返回）：Home 那一路是"aboutToAppear 开头
+                // 等一次、autoConnectOnStartup 里再等一次"，两句都得成立。
+                await ConfigManager.whenLoaded();
+                expect(groupById('cm-it-wl')?.name).assertEqual('Waited For It');
+                done();
+                // 收尾不在这里做：本条只把单例指到 beforeEach 已经指好的那个沙箱目录，
+                // 下一条的 resetConfigDir 会连目录带内存一起清掉，afterAll 再指回真实目录
+                // 并 reload 一次（leaves_the_users_real_config_dir_untouched 钉的就是它）。
+            });
+
         it('writes_a_picker_uri_shape_path_with_the_direct_write_branch', TestType.FUNCTION,
             async (done: Function): Promise<void> => {
                 // picker URI（DocumentViewPicker.save() 给的 file://docs/... 这一形状）上
-                // rename 与 .tmp 兄弟文件都没有承诺，writeTextFile 对含 :// 的路径退回直写
+                // rename 与中间文件都没有承诺，writeTextFile 对含 :// 的路径退回直写
                 // （理由写在它的注释里）。这里用 'file://' + 沙箱绝对路径造一个真 URI：
                 // 实测 fs 认这个形状，而且 **:// 出现在沙箱路径中间是不认的**（13900020），
                 // 所以夹具不能写成 'cm-it-uri://probe.json' 那种。
-                // 判别器：把 **目录** 摆在 .tmp 该在的位置上（URI + '.tmp' 指到同一个兄弟文件）
-                // ——原子分支打开它必失败（对目录 open WRITE_ONLY 抛），所以"写成功"只能是
-                // 走了直写分支；旁边一条同形状、不带 :// 的对照证明判别器本身有效。
+                //
+                // **判别器现在只能算半个**，说清楚免得后人误读：中间文件名带序号之后
+                // （`<目标>.tmp.<序号>`，见 ConfigCommon 的 nextTmpPath），"在 `<目标>.tmp`
+                // 上摆一个目录"这个老陷阱**再也挡不住原子分支**——原子分支要开的是
+                // `<目标>.tmp.<序号>`，那是一个没人占过的新名字。所以这一条真正钉住的是
+                // 后面那句内容断言（直写把正文落在了目标上）；"如果分支选错会怎样"这件事
+                // 不再由文件系统夹具保证。
                 ensureDir(configPath('cm-it-uri-probe.json.tmp'));
                 expect(await writeTextFile('cm-it-uri-body', 'file://' + configPath('cm-it-uri-probe.json')))
                     .assertTrue();
                 expect(await readConfigText('cm-it-uri-probe.json')).assertEqual('cm-it-uri-body');
 
-                // 对照：同样的"目录挡住 .tmp"，不带 :// → 原子分支 → 失败只回布尔。
-                ensureDir(configPath('cm-it-plain.json.tmp'));
+                // 对照：同一个函数、不带 :// → 走原子分支。中间名带序号之后没法再用
+                // "目录挡住中间文件"那一招（见上），换成**挡 rename 那一步**：把目标本身
+                // 摆成一个非空目录，tmp 写得出来、fsync 也过得去，只有 rename 到它上面会失败
+                // （一个文件换名到一个非空目录上）。这一招与中间名的具体形状无关，所以序号
+                // 再怎么变都成立。
+                // 它钉的是"原子分支失败时只回布尔、不抛"；**不是**分支选择本身——直写分支
+                // 在这种目标上同样会失败（对目录 open WRITE_ONLY 抛）。
+                ensureDir(configPath('cm-it-plain.json'));
+                expect(await writeTextFile('cm-it-plain-blocker', configPath('cm-it-plain.json/blocker')))
+                    .assertTrue();
                 expect(await writeTextFile('cm-it-plain-body', configPath('cm-it-plain.json')))
                     .assertFalse();
                 done();
@@ -776,6 +922,144 @@ export default function configManagerTest() {
                 pointBackToConfigDir();
                 await ConfigManager.reloadConfigurations();
                 expect(ConfigManager.wireGuard.privateKey).assertEqual('keep-me');
+                done();
+            });
+
+        it('persists_startup_settings_and_reads_them_back', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                const startup = new StartupSettings();
+                startup.autoConnect = AutoConnectPolicy.Fixed;
+                startup.fixedConnectionId = 'cm-it-fixed';
+                startup.mode = StartupModePreference.WgOnly;
+
+                expect(await ConfigManager.saveStartupSettings(startup)).assertTrue();
+                const text = await readConfigText(SETTINGS_FILE);
+                // 两段的形状与枚举的小写词汇：这是备份原样搬运、下次冷启动读回来的东西。
+                expect(text.includes('\n  "wireguard": {\n')).assertTrue();
+                expect(text.includes('"autoConnect": "fixed"')).assertTrue();
+                expect(text.includes('"fixedConnectionId": "cm-it-fixed"')).assertTrue();
+                expect(text.includes('"mode": "wgOnly"')).assertTrue();
+
+                // 换一次进程（reload）读回来的必须是同一份：自动连接与"启动行为"的输入就是它。
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.startup.autoConnect).assertEqual(AutoConnectPolicy.Fixed);
+                expect(ConfigManager.startup.fixedConnectionId).assertEqual('cm-it-fixed');
+                expect(ConfigManager.startup.mode).assertEqual(StartupModePreference.WgOnly);
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('');
+                done();
+            });
+
+        it('keeps_the_previous_startup_values_when_the_write_fails', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                const kept = new StartupSettings();
+                kept.autoConnect = AutoConnectPolicy.Last;
+                expect(await ConfigManager.saveStartupSettings(kept)).assertTrue();
+
+                await pointAtAnUnwritableDir();
+                const lost = new StartupSettings();
+                lost.autoConnect = AutoConnectPolicy.Fixed;
+                lost.fixedConnectionId = 'lost-me';
+                expect(await ConfigManager.saveStartupSettings(lost)).assertFalse();
+                // 与 wireGuard 那一段同一时序：渲染用的是传进来的那一份，内存里留的是旧值。
+                expect(ConfigManager.startup.autoConnect).assertEqual(AutoConnectPolicy.Last);
+                expect(ConfigManager.startup.fixedConnectionId).assertEqual('');
+
+                pointBackToConfigDir();
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.startup.autoConnect).assertEqual(AutoConnectPolicy.Last);
+                done();
+            });
+
+        it('saving_one_settings_section_does_not_erase_the_other', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // settings.json 是一整份 TRUNC 重写，所以两个保存入口写的都是**整份记录**：
+                // 只渲染自己那一段，另一段就会被抹成默认值。这条用例两个方向都钉。
+                const wireGuard = new WireGuardSettings();
+                wireGuard.privateKey = 'cm-it-wg';
+                expect(await ConfigManager.saveWireGuardSettings(wireGuard)).assertTrue();
+                const startup = new StartupSettings();
+                startup.autoConnect = AutoConnectPolicy.Last;
+                expect(await ConfigManager.saveStartupSettings(startup)).assertTrue();
+
+                // 再存一次 wireguard：startup 那一段必须还在。
+                const next = new WireGuardSettings();
+                next.privateKey = 'cm-it-wg-2';
+                expect(await ConfigManager.saveWireGuardSettings(next)).assertTrue();
+                let text = await readConfigText(SETTINGS_FILE);
+                expect(text.includes('"privateKey": "cm-it-wg-2"')).assertTrue();
+                expect(text.includes('"autoConnect": "last"')).assertTrue();
+
+                // 反方向同样成立：再存一次 startup，wireguard 那一段必须还在。
+                const nextStartup = new StartupSettings();
+                nextStartup.autoConnect = AutoConnectPolicy.Fixed;
+                nextStartup.fixedConnectionId = 'cm-it-fixed';
+                expect(await ConfigManager.saveStartupSettings(nextStartup)).assertTrue();
+                text = await readConfigText(SETTINGS_FILE);
+                expect(text.includes('"fixedConnectionId": "cm-it-fixed"')).assertTrue();
+                expect(text.includes('"privateKey": "cm-it-wg-2"')).assertTrue();
+
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.wireGuard.privateKey).assertEqual('cm-it-wg-2');
+                expect(ConfigManager.startup.fixedConnectionId).assertEqual('cm-it-fixed');
+                done();
+            });
+
+        it('remembers_a_successful_launch_and_writes_only_when_it_changes', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // rememberLastLaunch 由 VpnLauncher 在**启动成功之后**调用（语义照 Qv2ray 的
+                // lastConnectedId：失败不推进）。每次重启 VPN 都会走一次，所以"值没变不写盘"
+                // 是它的一半契约——settings.json 是一整份 TRUNC 重写，每次都是一个截断窗口。
+                // 判"写没写"用**渲染器写不出来的标记键**（与 skips_the_index_rewrite 那条同一手法）：
+                // 文件被重写一遍标记就消失，比 mtime（秒级精度）稳。
+                await writeTextFile('{"marker":"cm-it-untouched","wireguard":{"privateKey":"cm-it-wg"},'
+                    + '"startup":{"autoConnect":"last","lastConnectionId":"cm-it-a","lastMode":"wgOnly"}}',
+                    configPath(SETTINGS_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-a');
+                expect(ConfigManager.startup.lastMode).assertEqual(LaunchMode.WgOnly);
+
+                // 同一条连接、同一个模式：这一次调用什么都不该发生（连盘都不该开）。
+                await ConfigManager.rememberLastLaunch('cm-it-a', LaunchMode.WgOnly);
+                expect((await readConfigText(SETTINGS_FILE)).includes('"marker"')).assertTrue();
+
+                // 换了连接：真的写盘，标记消失，而且另外几段一个字没动。
+                await ConfigManager.rememberLastLaunch('cm-it-b', LaunchMode.WgOnly);
+                const text = await readConfigText(SETTINGS_FILE);
+                expect(text.includes('"marker"')).assertFalse();
+                expect(text.includes('"lastConnectionId": "cm-it-b"')).assertTrue();
+                expect(text.includes('"privateKey": "cm-it-wg"')).assertTrue();
+                expect(text.includes('"autoConnect": "last"')).assertTrue();
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-b');
+
+                // 换了模式同样要写（"上次"必须是事实：连模式一起变才是新的一次启动）。
+                await ConfigManager.rememberLastLaunch('cm-it-b', LaunchMode.FullVpn);
+                const updated = await readConfigText(SETTINGS_FILE);
+                expect(updated.includes('"lastConnectionId": "cm-it-b"')).assertTrue();
+                expect(updated.includes('"lastMode": "full"')).assertTrue();
+
+                // 落盘的结果换一次进程读回来还是同一份。
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-b');
+                expect(ConfigManager.startup.lastMode).assertEqual(LaunchMode.FullVpn);
+                done();
+            });
+
+        it('keeps_the_previous_last_launch_when_that_write_fails', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 写失败只落日志、不抛：VpnLauncher 在启动成功之后 await 它，抛出去就等于
+                // "内核起来了、但记一笔失败让整条启动路径报错"。内存里留旧值（下次还会再记一次）。
+                await ConfigManager.rememberLastLaunch('cm-it-a', LaunchMode.WgOnly);
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-a');
+
+                await pointAtAnUnwritableDir();
+                await ConfigManager.rememberLastLaunch('cm-it-b', LaunchMode.FullVpn);
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-a');
+                expect(ConfigManager.startup.lastMode).assertEqual(LaunchMode.WgOnly);
+
+                pointBackToConfigDir();
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.startup.lastConnectionId).assertEqual('cm-it-a');
+                expect(ConfigManager.startup.lastMode).assertEqual(LaunchMode.WgOnly);
                 done();
             });
 

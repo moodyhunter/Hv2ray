@@ -8,7 +8,7 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
 - 设备：`phone` / `tablet` / `2in1`；上游：https://github.com/moodyhunter/Hv2ray
 - 构建走 `devecocli`（`@deveco-test/hmos-deveco-cli`），本仓库**没有 `hvigorw` wrapper**
 
-## 0. 最省时间的四条事实
+## 0. 最省时间的五条事实
 
 1. **`build-profile.json5` 与 `entry/src/main/cpp/core/` 下的二进制都不在版本库里。** `core/` 里 tracked 的只有三个
    文件：`product.tar.gz`、该目录自己的 `.gitignore`、`.gitkeep`；忽略规则来自那份**嵌套** `.gitignore`（`*.so` /
@@ -29,6 +29,15 @@ Hv2ray 是一个 HarmonyOS（Stage model）VPN 客户端：ArkTS/ArkUI 界面 + 
    `core/config/ConfigManager.ets`**。组上的 `subscription`（只内联在 groups.json 的组记录里）是第二个现场：**读它有三处**
    ——`ConfigRecords.ets` 的 `readGroupSubscription`（唯一判定）、`ConfigModel` 的 private `normalizeGroupSubscription`（读盘）、
    `BackupModel.parseSnapshotParts`（快照）；后者是**重建对象**，不显式读出来的字段会在还原时静默丢掉。
+   `settings.json` 是**第二个有双形状的文件**（启动行为那一支加的）：现在是 `{ wireguard: {...}, startup: {...} }` 两段，
+   老形状（那七个 WireGuard 字段直接摆顶层、没有 `wireguard` 这个键）**只有读侧认**。三条连带约束，每条都能单独踩：
+   ① 形状过期的判定只有 `SettingsRecordRoot.legacyFlatShape` 一处（经 `IIngestFlags.settingsShapeOutdated` 出来），
+   落盘侧的守卫在 `ConfigManager.saveConfigurations`——文件缺失/为空/整份读不出**都算 false**，否则就是用空配置盖磁盘。
+   ② `renderSettingsRecord` 收**两份实例**（wireGuard + startup）：这个文件是一整份 TRUNC 重写，只渲染一段就把另一段
+   抹成默认值，所以三个调用点（`saveWireGuardSettings` / `saveStartupSettings` / `rememberLastLaunch`）各自把另一份
+   从内存里的当前值带上。③ 枚举 ↔ 磁盘小写串的映射只在 `core/config/StartupSettings.ets`，**读与写共用那张表**——
+   各写一遍 switch 就是"存进去的和读出来的是两个值"那种最难归因的坏法。而备份层对 settings.json **原样搬运**，
+   所以形状变了、备份层一个字没改、`BACKUP_FORMAT_VERSION` 也没升（见 `core/backup/README.md` 第 3.1 节）。
 4. **连接索引从 groups.json 拆到了独立的 `connections.json`，读侧双读、写侧单写、写序固定。** 以 `connections.json` 为准，
    groups.json 里那段 legacy `connections` 只补前者没有的 id；两份解析彼此独立，坏一份不带崩另一份。这条来源规则只有两个
    实现但必须同一条：`ConfigModel.ingestRecords` 读配置目录，`BackupModel.parseSnapshotParts` 经 `indexSourcesOf()` 读快照
@@ -88,11 +97,12 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 - **用例不参与 lint**：`code-linter.json5` 的 `ignore` 含 `"**/src/ohosTest/**/*"`，跑那个目录回 `No defects found.` /
   `Files checked: 0`；用例的语法/类型闸门只有 `devecocli build --modules entry@ohosTest`（§7.3）与真机上那条 `aa test`。
   **纯层的 `.ts` 却在 lint 范围里**（`files` 是 `["**/*.ets", "**/*.ts"]`）；哪些文件仍留 `.ts`、为什么，写在 §5。
-- **不带路径跑全仓是 7 条**（由带 §8 那支 WIP 实测的 8 条减掉它的 1 条推出，未切到 HEAD 复跑；全是 Warning，`Errors: 0`，`Files checked: 3`）：① `3rdparty/module_filter_list/Index.ets` 的
+- **不带路径跑全仓是 8 条**（工作区实测；全是 Warning，`Errors: 0`，`Files checked: 4`）：① `3rdparty/module_filter_list/Index.ets` 的
   `hp-arkts-no-use-any-export-current`；②–⑥ `SerializableTypes.ts` 的 `no-explicit-any` ×2 与 `no-unsafe-return` /
-  `no-unsafe-call` / `no-unsafe-member-access`（**已知未修项，登记在 §8**）；⑦ `Generation.ets` 的 `bad-deep-clone-check`。
-  只跑 `entry/src/main/ets` 是其中的 6 条、`Files checked: 2`；**带 §8 那支未提交改动跑会多 1 条 `consistent-type-imports`**（来自那支新增的文件）。**`Files checked` 只数"有 finding 的文件"**，不能用来判断扫过哪些文件——`entry/src/main/ets`
-  下是 46 个 `.ets` + 4 个 `.ts`，跑它也只报 2 个；看扫了什么是看 `files` / `ignore`。
+  `no-unsafe-call` / `no-unsafe-member-access`（**已知未修项，登记在 §8**）；⑦ `ConnectionTags.ts` 的
+  `consistent-type-imports`；⑧ `Generation.ets` 的 `bad-deep-clone-check`。
+  只跑 `entry/src/main/ets` 是其中的 7 条、`Files checked: 3`。**`Files checked` 只数"有 finding 的文件"**，不能用来判断扫过哪些文件——`entry/src/main/ets`
+  下是 50 个 `.ets` + 5 个 `.ts`，跑它也只报 3 个；看扫了什么是看 `files` / `ignore`。
 - **`--incremental` 在 help 里、实际不支持**（`error: unknown option '--incremental'`，rc=1）；路径参数一次只接一个
   （`error: too many arguments for 'lint'. Expected 1 argument but got 2.`）；`--fix` 是真的，但**会改源码**。
 
@@ -103,8 +113,8 @@ devecocli log --bundle-name me.moody.hv2ray --crash --tail 200
 
 | 用例（都在 `entry/src/ohosTest/ets/test/`） | 覆盖的东西 | 要不要设备状态 |
 | --- | --- | --- |
-| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets`、`ConfigModel.test.ets`、`SubscriptionModel.test.ets`、`RuntimeSupport.test.ets`、`GeoAssets.test.ets` | 备份格式与还原决策（含索引来源的 `connectionIndexSourceTest` / `configFileMappingTest`）、分享链接解析与 V5 映射、启动装配（生成配置每一项的字段值与 notes）、配置模型的记录格式与增删改 / 导入匹配 / 族属判定（端点 → IPv4/IPv6）、订阅正文的解状与分桶、内核错误串拆段与界面用的格式化/谓词、geo 资产的 `shouldCopyGeoAsset` 真值表 / mtime 秒→毫秒 / sidecar 解析 / **预置清单与 `ConfigTags` 那两条常量同源** | 不要：不碰 fs、不建 context。`RuntimeSupport.test.ets` 的"不纯"只在 import（`utils/Common`、`pages/PageCommon`、`vpn/KernelFault`），用例本身不给任何设备状态 |
-| `BackupStore.test.ets`、`ShareLinkDecode.test.ets`、`ConfigManager.test.ets`、`GeoStore.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为、落盘层的先删后写 / 写失败只回布尔 / 两条通知时序 / settings.json 成功才推进内存、族属的进程内缓存（`ensureFamilies` 读正文把缓存取到最新、`familyOf` 只查表；它只保证取值，"哪些行重画"归界面判定）、geo 资产从 rawfile 拷进沙箱（缺失才拷 / 强制替换 / `.tmp` 残留 / 失败只回报不抛） | 要：这几类只能在沙箱里验 |
+| `BackupModel.test.ets`、`ShareLink.test.ets`、`LaunchPlan.test.ets`、`ConfigModel.test.ets`、`SubscriptionModel.test.ets`、`RuntimeSupport.test.ets`、`GeoAssets.test.ets` | 备份格式与还原决策（含索引来源的 `connectionIndexSourceTest` / `configFileMappingTest`、**settings.json 新形状原样进出备份**）、分享链接解析与 V5 映射、启动装配（生成配置每一项的字段值与 notes）与**自动连接的两条真值表**（`autoConnectPolicyTest`：`resolveAutoConnectId` 的三态、空 id 一律不连、`resolveLaunchMode` 没有上次时退回 WgOnly、`??` 而不是 `\|\|` 那一条）、配置模型的记录格式与增删改 / 导入匹配 / 族属判定（端点 → IPv4/IPv6）/ **settings.json 两段的双形状读（老扁平形状、一段坏不带崩另一段、认不出的枚举退回默认、渲染两份实例）**、订阅正文的解状与分桶、内核错误串拆段与界面用的格式化/谓词、geo 资产的 `shouldCopyGeoAsset` 真值表 / mtime 秒→毫秒 / sidecar 解析 / **预置清单与 `ConfigTags` 那两条常量同源** | 不要：不碰 fs、不建 context。`RuntimeSupport.test.ets` 的"不纯"只在 import（`utils/Common`、`pages/PageCommon`、`vpn/KernelFault`），用例本身不给任何设备状态 |
+| `BackupStore.test.ets`、`ShareLinkDecode.test.ets`、`ConfigManager.test.ets`、`GeoStore.test.ets` | 真实沙箱文件读写（那份配置目录是用例自建的，不是用户现有的）、`@kit.ArkTS` 的 base64 行为、落盘层的先删后写 / 写失败只回布尔 / 两条通知时序 / settings.json（两段）成功才推进内存、**存一段不许抹掉另一段 / 老形状 settings.json 在冷启动那两步迁成新形状且只动那一份 / 新形状一个字节都不重写 / `rememberLastLaunch` 值没变不写盘且写失败留旧值**、**`whenLoaded()` 真的在等**（不 await 地起一次 load、之后读得到那份夹具里的组；钉的是"它不是空操作"，因为它的失败模式是全静默的）、**含 `://` 的路径走直写分支**（对照那一条的判别器与中间名的具体形状有关——中间名改成带序号之后"在 `<目标>.tmp` 上摆目录"挡不住原子分支，所以对照改成了"目标是非空目录 → rename 那一步失败"）、族属的进程内缓存（`ensureFamilies` 读正文把缓存取到最新、`familyOf` 只查表；它只保证取值，"哪些行重画"归界面判定）、geo 资产从 rawfile 拷进沙箱（缺失才拷 / 强制替换 / `.tmp` 残留 / 失败只回报不抛） | 要：这几类只能在沙箱里验 |
 
 真机用例不许盖掉设备上现有的数据：走 `ConfigManager` 单例的那几步先 `ConfigManager.setConfigDirForTest(<filesDir>/…-it/config)`
 指到用例自建的临时目录，再 `reloadConfigurations()` 之后才跑；`afterAll` 删掉临时目录、把单例指回原路径**并且再 reload 一次**
@@ -157,16 +167,16 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 | `entry/src/main/module.json5` | Ability 声明：`EntryAbility`、`EntryBackupAbility`(backup)、`VpnAbility`(vpn)、权限 |
 | `entry/src/main/ets/entryability/EntryAbility.ets` | 冷启动：`loadConfigurations()` → 紧接着 `saveConfigurations()`（§0.4）→ `ensureGeoAssets()`（§0.5，失败只落日志）→ `startBackgroundRunning`（taskKeeping + wantAgent 指向 `VPN_ABILITY_NAME`） |
 | `entry/src/main/ets/entrybackupability/EntryBackupAbility.ets` | 系统级备份/还原（`BackupExtensionAbility`，`type: "backup"` + `$profile:backup_config`）：`onBackup()` 调 `writeConsolidatedBackup(ConfigManager.configDirPath)`，有 fatal issue 时不写快照、反而删掉旧的 `backup.json`（不拿坏快照盖还好的数据）；`onRestore(bundleVersion)` 调 `restoreSystemBackup(..., {code, name})` 并把 issues 逐条落日志。判断与处理全在 `core/backup/`，与 Settings 页共用同一份 |
-| `entry/src/main/ets/pages/Index.ets`、`Settings.ets`、`Configurations.ets`、`FilterListDemo.ets`、`PageCommon.ets` | Tabs 外壳（`Home` / `Configurations` / `Settings`）；WG 参数与备份/还原入口；订阅页（取正文 → 看一眼 → 导进来，只调 `core/subscription/` 与 `ConfigManager`，自己不解正文，"建组 + 导入"按序 await）；`FilterListDemo` 是 demo 页（`Settings.ets` 里那段 `if (DEBUG)` 包着的 `module_filter_list` 展示同属 demo 残留），都不属于主功能；界面侧的派生状态与格式化（`GlobalStat` / `GlobalKernelStatus` 自订阅 events、`textOfResource`、`formatEpochMs`、`kernelStatusColor` / `kernelStatusLabel`），不含业务决策 |
-| `entry/src/main/ets/pages/Home.ets` | 分组+连接列表、导航分栏（`DETAIL_ROUTE` / `GROUPS_ROUTE` 定义在这里，分发在 `detailPageMap`）、增删改与校验。族属标记的文字来自 core 的常量，页面不拼：`aboutToAppear` 先 `await refreshFamilies()` 再建第一版列表——代价是冷启动对每条连接各读一次正文；取值是全量收集成员 id（**不**按搜索关键字过滤：过滤只影响显示），`ConfigManager.ensureFamilies(ids)` 只把进程内缓存取到最新；`configListener` 里取族属排在 `refreshGroupRows()` **之后**、并且**不放进** `refreshGroupRows`——搜索框每个按键都会重算派生视图，那种改动不影响族属，每次按键去问一遍 core 是白付一次调用；**"哪些行旧了"由界面判定**：遍历 `connectionRowCache`，把 `row.family !== ConfigManager.familyOf(connId)` 的几条丢掉再走一遍 `refreshGroupRows`。这条判定为什么挪不给 core、又为什么要"换新实例 + 换键值"才重画，见 §8 最后一条 |
-| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗）、`HomeListRow`（一行连接：`@Param endpointFamily` 是族属标记，有值时走 HDS 的 `textItem.secondaryText` 并且**不设** `cardHeight`）、`HomeEditSheet`、`HomeGroupsPage`（分组管理页：组的增删改查与订阅，含手动"更新订阅"）、`HomeCommon`（列表派生视图与行尺寸；`HomeConnectionRow.family` 是 readonly 而不是 `@Trace`，行的 `.key()` 把 family 接在 connId 后面，例外写在类注释上） |
+| `entry/src/main/ets/pages/Index.ets`、`Settings.ets`、`Configurations.ets`、`FilterListDemo.ets`、`PageCommon.ets` | Tabs 外壳（`Home` / `Configurations` / `Settings`）；WG 参数、**"启动行为"那一段**（§4 的自动连接）与备份/还原入口。"启动行为"那一栏的规则：三个下拉（自动连接 / 要自动连接的配置 / 启动模式）**改动即保存、没有保存按钮**（`saveStartup` → `ConfigManager.saveStartupSettings`），所以界面上那三个 `@Local` 只是 `ConfigManager.startup` 的镜像、不是第二个真相，落盘失败就 `loadStartupFromManager()` 退回；**in-flight 保护在 `saveStartup` 那一层而不在三个 onSelect 里**（那三个回调是 `void this.saveStartup(...)`，谁先谁后由那一次 `applyChanges` 决定，只有 `saveStartup` 看得见"上一次还没写完"），三个 Select 在忙时 `.enabled(false)` 是第一道、`saveStartup` 里那个 `isStartupBusy` 判定是第二道（`@Local` 的变更要走一次渲染，那一瞬间足够点出第二次）；每次写盘都从**当前内存那一份**复制出新实例（`startupCopy`），只改自己要改的那一个字段——`lastConnectionId` / `lastMode` 由 `VpnLauncher` 推进，界面少带一个字段就把"上次连的是谁"抹掉；下拉的候选是 `namedConnections()`（从 `allGroups` 收集成员 id 再取实例，所以索引里没有分组引用的孤儿条目不在下拉里）。订阅页（取正文 → 看一眼 → 导进来，只调 `core/subscription/` 与 `ConfigManager`，自己不解正文，"建组 + 导入"按序 await）；`FilterListDemo` 是 demo 页（`Settings.ets` 里那段 `if (DEBUG)` 包着的 `module_filter_list` 展示同属 demo 残留），都不属于主功能；界面侧的派生状态与格式化（`GlobalStat` / `GlobalKernelStatus` 自订阅 events、`textOfResource`、`formatEpochMs`、`kernelStatusColor` / `kernelStatusLabel`），不含业务决策 |
+| `entry/src/main/ets/pages/Home.ets` | 分组+连接列表、导航分栏（`DETAIL_ROUTE` / `GROUPS_ROUTE` 定义在这里，分发在 `detailPageMap`）、增删改与校验，以及**冷启动的自动连接**：`aboutToAppear` 末尾 `void this.autoConnectOnStartup()`（走的是 §4"启动 VPN"里那一条），每进程一次靠**两个模块级旗**（`autoConnectRunning` 在第一个 await 之前立、`autoConnectDone` 在读完配置之后才立——合成一个旗就得二选一）；决策全在 `LaunchModel` 那两个 `resolve*` 里，这里只做界面才能做的四件（同步 `isFullVpn`、选中那条、弹窗、调 `VpnLauncher`）。族属标记的文字来自 core 的常量，页面不拼：`aboutToAppear` 的**第一句**是 `await ConfigManager.whenLoaded()`，**两个消费者共用这一处等待**（左列表与自动连接都要求"配置已经读进来"，而框架不保证 `EntryAbility.onCreate` 里那次 load 先跑完；只加固自动连接那一处的话，输掉竞态的表现是**列表空白、右侧详情页却已经连上了**，而且要切一次 Tab 才恢复），之后才 `await refreshFamilies()` 再建第一版列表——代价是冷启动对每条连接各读一次正文；取值是全量收集成员 id（**不**按搜索关键字过滤：过滤只影响显示），`ConfigManager.ensureFamilies(ids)` 只把进程内缓存取到最新；`configListener` 里取族属排在 `refreshGroupRows()` **之后**、并且**不放进** `refreshGroupRows`——搜索框每个按键都会重算派生视图，那种改动不影响族属，每次按键去问一遍 core 是白付一次调用；**"哪些行旧了"由界面判定**：遍历 `connectionRowCache`，把 `row.family !== ConfigManager.familyOf(connId)` 的几条丢掉再走一遍 `refreshGroupRows`。这条判定为什么挪不给 core、又为什么要"换新实例 + 换键值"才重画，见 §8 最后一条 |
+| `entry/src/main/ets/pages/components/` | Home 的拆分件：`HomeDetail`（选中连接的详情、启停入口与失败弹窗；`LaunchFailure` → 文案是 private `startFailureMessage` 的**逐成员 switch**，与 `Home.startupFailureMessage` 同一形状——三元会把"其余"折成一种，新加成员静默走错分支）、`HomeListRow`（一行连接：`@Param endpointFamily` 是族属标记，有值时走 HDS 的 `textItem.secondaryText` 并且**不设** `cardHeight`）、`HomeEditSheet`、`HomeGroupsPage`（分组管理页：组的增删改查与订阅，含手动"更新订阅"）、`HomeCommon`（列表派生视图与行尺寸；`HomeConnectionRow.family` 是 readonly 而不是 `@Trace`，行的 `.key()` 把 family 接在 connId 后面，例外写在类注释上） |
 | `entry/src/main/ets/core/common/` | `ISerializable.ets`：抽象基类，`Serialize()` / `Fill()` 各包一个抽象的 `doSerialize()` / `doFill()`。`SerializableTypes.ts`：`Ctor` / `AbstractCtor` 与 `extendsBase()`（按原型链判子类）。`ConfigModel` 的两个记录类、`Connection`、`ConfigMetadata`、`WgSettings` 都是它的子类，`parseRecordText` 靠 `extendsBase` 决定走 `new + Fill` 还是直接 `JSON.parse`——所以 `ISerializable` 会把 `utils/Logging`（→ hilog）带进这些类，这就是"ConfigModel 保留 Logger"那条链路 |
-| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯（边界见 §5）：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ 组的 `planCreateGroup` / `planRenameGroup` / `planRemoveGroup` / `planSetGroupSubscription` + 连接的 `planImport` / `planRename` / `planMove` / `planRemove` / `planUpdateContent` / `planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords(groupsText, settingsText, connectionsText)`（三个入参都是摊平的文件正文，读不到传 `undefined`；含订阅槽的归一化与索引的双读合并，规则见 §0.4）+ `parseRecordText` / `renderRecordText` / `endpointKeyOf` / `identityKeyOf`（认同一条连接用后者：端点 + uuid/password）+ 族属判定 `endpointFamilyOf`（复用 private `primaryEndpoint` / `addressFamily`；只有字面量 IP 才算，域名和读不出的写法是空串 = 不显示标记；标记文字 `FAMILY_IPV4` / `FAMILY_IPV6` 是这一层的未导出常量）。描述磁盘形状的是本文件内两个未导出的记录类：`GroupsRecordRoot`（`doSerialize` **只写 `groups`**；`doFill` 仍读 legacy `connections` 但必须容忍它缺失或不是数组——那里一抛的后果见 §4）与 `ConnectionsIndexRoot`（connections.json 的顶层）。要重写索引的落点共九处：`planCreateGroup` / `planRenameGroup` / `planSetGroupSubscription` / `planRemoveGroup` / `planRemove` / `planRename` / `planMove` 直接取 `renderIndexRecords()`，`planAddConnection` / `planImport` 经 `appendIndexRecords()`；第 10 处是 `ConfigManager.saveConfigurations()`。**`planUpdateContent` 是唯一的例外：它只写 `connections/<id>.json`，索引里没有它的份**（钉它的用例是 `plans_only_the_connection_file_for_a_content_update`）。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
-| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs` / `application` / `BuildProfile` 的**文件读写后端** + 单例 + 变更通知：`CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config'`；`loadConfigurations()` 读**三份**（`groups.json` / `settings.json` / `connections.json`，最后那份读不到就交 `undefined` 由 model 回退——老配置就是没有这个文件，**不是错误**）、`saveConfigurations()` 写**两份索引**（`connections.json` 在前）、private `applyChanges()` **先删后写**、顺序照 writes 数组；还有 `reloadConfigurations()` / `setConfigDirForTest()` / `readGroupContents()` / `loadConnectionFromFile()` / `onChanged` / `offChanged`；族属走进程内缓存（`familyOf` 同步查表、`ensureFamilies` 读正文刷新、返回 `void`）。`Date.now()` 在这里取。各条时序的语义见 §4 |
-| `entry/src/main/ets/core/config/ConfigRecords.ets`、`Connection.ets` | 前者：`IGroup`（groups.json 里 `groups` 数组的元素；`subscription` 是**必填**，普通组带一个 `address` 为空串的槽——"是不是订阅组"只有 address 一个判据，文件始终自描述）+ `IGroupSubscription` / `emptyGroupSubscription` + `readGroupSubscription`（只看 `address` 非空，`updatedAt` 不参与判定，`null` 单独挡掉）+ `DEFAULT_GROUP_ID='default'` / `SUBSCRIPTION_GROUP_ID='subscription'`（界面要藏掉删除入口的就是这两个常量）+ `IImportedConnection` / `IImportSummary`；它留在纯层的条件是不 import `fs` / `hilog` / `application` / `util` / `http` / native。后者是 **connections.json** 的活状态类：`@ObservedV2`，字段只有 `id` / `@Trace name` / `metadata`（正文在 `connections/<id>.json`），`doFill` / `doSerialize` 读写的就是这三个键；`insertConnection` 与 `ingestRecords` 造的、`connections` Map 存的、Home 行缓存按 id 复用的是**同一个实例**——改名之类的写法是**改实例的 `@Trace`**，不是换新对象（换新对象才重画，见 §8 最后一条） |
-| `entry/src/main/ets/core/config/ConfigMetadata.ets`、`ConfigCommon.ets`、`ConfigTags.ets`、`Generation.ets`、`WgParams.ets`、`WgSettings.ets` | `ConfigMetadata`：`Connection.metadata` 的可序列化包装（内部是 `Map`，非字符串值丢掉并报错、白名单之外的 key **照样保留**只警告——磁盘上的未知字段不能在读回时消失；合法 key 目前只有 `'protocol'`）。`ConfigCommon`：只剩 `readFullFile` / `writeTextFile` 两个搬字节的函数（解析与渲染归 `ConfigModel`）。`ConfigTags`：**内核配置里**的出站/入站 tag（`PROXY_OUTBOUND_TAG='outbound'` / `DIRECT_OUTBOUND_TAG='direct'` / `WG_OUTBOUND_TAG='wg-outbound'` / `API_INBOUND_TAG` / `API_OUTBOUND_TAG` / `TUN_INBOUND_TAG='tun'` / `HTTP_INBOUND_TAG='http-in'`）、stats 端口（`STATS_PORT` / `STATS_PORT_VALUE=18888`）、geo 路径（`GEOSITE_PATH` / `GEOIP_PATH`）的单一来源——路由规则按 tag 指向出站，**这些值必须同源**，改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处）。`Generation`：`ConfigurationBuilder` 在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard，**纯**——跳过了什么一律进 `builder.notes`，由调用方落日志。`WgParams`：`IWgParams`（WireGuard 出站的参数形状）+ `parseCidr`，另有一份 private `isUnsignedDecimal`（那一层不能 import `utils/Common.ets`）。`WgSettings`：`WireGuardSettings`（`extends ISerializable implements IWgParams`）就是 `settings.json` 的活状态类（`privateKey` / `peerPublicKey` / `peerEndpoint` / `localIp` / `mtu: 1420` / `keepaliveInterval: 25` / `routes: string[]`），字段默认空值是**刻意的**（§6）；`Generation` 侧只认那个接口，不被 `ISerializable → hilog` 拖住 |
+| `entry/src/main/ets/core/config/ConfigModel.ets` | 配置的**全部决策与记录格式**，纯（边界见 §5）：`@ObservedV2` 的活状态（groups / connections / wgSettings）+ 组的 `planCreateGroup` / `planRenameGroup` / `planRemoveGroup` / `planSetGroupSubscription` + 连接的 `planImport` / `planRename` / `planMove` / `planRemove` / `planUpdateContent` / `planAddConnection`（返回要写的 `{path, content}` 与要删的相对路径）+ `ingestRecords(groupsText, settingsText, connectionsText)`（三个入参都是摊平的文件正文，读不到传 `undefined`；含订阅槽的归一化与索引的双读合并，规则见 §0.4）+ `parseRecordText` / `renderRecordText` / `endpointKeyOf` / `identityKeyOf`（认同一条连接用后者：端点 + uuid/password）+ 族属判定 `endpointFamilyOf`（复用 private `primaryEndpoint` / `addressFamily`；只有字面量 IP 才算，域名和读不出的写法是空串 = 不显示标记；标记文字 `FAMILY_IPV4` / `FAMILY_IPV6` 是这一层的未导出常量）+ 启动行为的活状态（`startup` getter / `setStartup`，`clear()` 与 `wireGuard` 一起复位）。描述磁盘形状的是本文件内**三个**未导出的记录类：`GroupsRecordRoot`（`doSerialize` **只写 `groups`**；`doFill` 仍读 legacy `connections` 但必须容忍它缺失或不是数组——那里一抛的后果见 §4）、`ConnectionsIndexRoot`（connections.json 的顶层）与 `SettingsRecordRoot`（settings.json 的顶层，`wireguard` + `startup` 两段**各自**解析各自兜默认值，一段坏不带崩另一段；它那个 `legacyFlatShape` 是"这一份是老形状"的**唯一判据**，见 §0.3）。**`renderSettingsRecord` 收两份实例**（wireGuard + startup），只渲染一段就把另一段抹成默认值。要重写索引的落点共九处：`planCreateGroup` / `planRenameGroup` / `planSetGroupSubscription` / `planRemoveGroup` / `planRemove` / `planRename` / `planMove` 直接取 `renderIndexRecords()`，`planAddConnection` / `planImport` 经 `appendIndexRecords()`；第 10 处是 `ConfigManager.saveConfigurations()`。**`planUpdateContent` 是唯一的例外：它只写 `connections/<id>.json`，索引里没有它的份**（钉它的用例是 `plans_only_the_connection_file_for_a_content_update`）。用例在 `entry/src/ohosTest/ets/test/ConfigModel.test.ets` |
+| `entry/src/main/ets/core/config/ConfigManager.ets` | 唯一碰 `fs` / `application` / `BuildProfile` 的**文件读写后端** + 单例 + 变更通知：`CONFIG_FILES_PATH_PREFIX = DEBUG ? 'config-debug' : 'config'`；`loadConfigurations()` 读**三份**（`groups.json` / `settings.json` / `connections.json`，最后那份读不到就交 `undefined` 由 model 回退——老配置就是没有这个文件，**不是错误**），它现在是**外壳**：同步调 private `readConfigFromDisk()` 拿到 promise、立刻存进 `loadPromise`、再 await——那个赋值在**第一个 await 之前**，这正是 `whenLoaded()` 能成立的全部理由，把它挪到任何 await 之后就把保证弄丢；`saveConfigurations()` 写**两份索引**（`connections.json` 在前）、**三条守卫**（无迁移不回写 / 不拿空盖好数据 / `settingsShapeOutdated` 单独成立时只写 settings.json 那一份）、private `applyChanges()` **先删后写**、顺序照 writes 数组；还有 `reloadConfigurations()` / `setConfigDirForTest()` / `readGroupContents()` / `loadConnectionFromFile()` / `onChanged` / `offChanged`；启动行为那一支新增的四个 API：`startup` getter（界面与首页自动连接读它）、`saveStartupSettings()`（与 `saveWireGuardSettings` 同一时序：先落盘、成功才 `setStartup`、失败只回 false）、`rememberLastLaunch(connId, mode)`（由 `VpnLauncher` 在起完之后调用，**值没变就不写盘**，落盘走 `applyChanges` 而不是直接 `writeTextFile`）、`whenLoaded()`（**没在跑就立刻返回**，不排队不重试，因此**幂等**；调用点是 `Home.aboutToAppear` 的**第一句**，外加 `Home.autoConnectOnStartup` 里再确认的那一句——**两个消费者共用前者**，理由是 `EntryAbility.onCreate` 与窗口 Stage 的创建是两条独立的异步链，框架不保证先跑完 load。它的不变量在调用那一侧：**`await ConfigManager.loadConfigurations()` 之前不许出现任何 await**，否则首页调它时"有一次 load 正在跑"还没被记下、它静默退化成空操作，自动连接从此永不生效而没有任何报错。用例：`when_loaded_waits_for_a_load_that_is_still_running`）；族属走进程内缓存（`familyOf` 同步查表、`ensureFamilies` 读正文刷新、返回 `void`）。`Date.now()` 在这里取。各条时序的语义见 §4 |
+| `entry/src/main/ets/core/config/ConfigRecords.ets`、`Connection.ets` | 前者：`IGroup`（groups.json 里 `groups` 数组的元素；`subscription` 是**必填**，普通组带一个 `address` 为空串的槽——"是不是订阅组"只有 address 一个判据，文件始终自描述）+ `IGroupSubscription` / `emptyGroupSubscription` + `readGroupSubscription`（只看 `address` 非空，`updatedAt` 不参与判定，`null` 单独挡掉）+ `DEFAULT_GROUP_ID='default'` / `SUBSCRIPTION_GROUP_ID='subscription'`（界面要藏掉删除入口的就是这两个常量）+ `IImportedConnection` / `IImportSummary`；它留在纯层的条件是不 import `fs` / `hilog` / `application` / `util` / `http` / native。后者是 **connections.json** 的活状态类：`@ObservedV2`，字段只有 `id` / `@Trace name` / `tags` / `metadata`（正文在 `connections/<id>.json`），`doFill` / `doSerialize` 读写的就是这四个键；`insertConnection` 与 `ingestRecords` 造的、`connections` Map 存的、Home 行缓存按 id 复用的是**同一个实例**——改名之类的写法是**改实例的 `@Trace`**，不是换新对象（换新对象才重画，见 §8 最后一条） |
+| `entry/src/main/ets/core/config/ConfigMetadata.ets`、`ConfigCommon.ets`、`ConfigTags.ets`、`Generation.ets`、`StartupSettings.ets`、`WgParams.ets`、`WgSettings.ets` | `ConfigMetadata`：`Connection.metadata` 的可序列化包装（内部是 `Map`，非字符串值丢掉并报错、白名单之外的 key **照样保留**只警告——磁盘上的未知字段不能在读回时消失；合法 key 目前只有 `'protocol'`）。`ConfigCommon`：只剩 `readFullFile` / `writeTextFile` 两个搬字节的函数（解析与渲染归 `ConfigModel`）。**`writeTextFile` 的中间文件名是 `<目标>.tmp.<序号>`（进程内单调递增，`nextTmpPath`），不是固定的 `<目标>.tmp`**：同一个目标可以被并发写（迁移那一次冷启动上 `saveConfigurations()` 与自动连接尾部的 `rememberLastLaunch()` 都写 settings.json），固定名会让其中一次的 `renameSync` 拿到 ENOENT 而静默失败，更坏的是对方的 `open(TRUNC)` 落在"写完、还没 rename"之间时**换上去的是后写者的正文**（长度不同还可能拼出混合正文）。**同一次调用里写 → fsync → rename 三步用的是同一个名字**（函数里那个局部 const，别在任何一步重新拼）。代价刻意接受：进程在 open 与 rename 之间被杀留下的残件不再自愈（固定名会被下一个进程 TRUNC 覆盖掉，带序号的谁也不认），只留在配置目录里，顶层白名单与读侧都不看它们。含 `://` 的路径退回直写（`writeDirectly`）、不产生中间文件。`ConfigTags`：**内核配置里**的出站/入站 tag（`PROXY_OUTBOUND_TAG='outbound'` / `DIRECT_OUTBOUND_TAG='direct'` / `WG_OUTBOUND_TAG='wg-outbound'` / `API_INBOUND_TAG` / `API_OUTBOUND_TAG` / `TUN_INBOUND_TAG='tun'` / `HTTP_INBOUND_TAG='http-in'`）、stats 端口（`STATS_PORT` / `STATS_PORT_VALUE=18888`）、geo 路径（`GEOSITE_PATH` / `GEOIP_PATH`）的单一来源——路由规则按 tag 指向出站，**这些值必须同源**，改一处没改另一处就是静默的路由错误（`'outbound'` 一度散在 6 处）。`Generation`：`ConfigurationBuilder` 在持久化配置上追加 stats API、TUN inbound、direct outbound、rules、WireGuard，**纯**——跳过了什么一律进 `builder.notes`，由调用方落日志。`WgParams`：`IWgParams`（WireGuard 出站的参数形状）+ `parseCidr`，另有一份 private `isUnsignedDecimal`（那一层不能 import `utils/Common.ets`）。`WgSettings`：`WireGuardSettings`（`extends ISerializable implements IWgParams`）是 settings.json 里 **`wireguard` 那一段**的活状态类（`privateKey` / `peerPublicKey` / `peerEndpoint` / `localIp` / `mtu: 1420` / `keepaliveInterval: 25` / `routes: string[]`；顶层那份是 `SettingsRecordRoot`），字段默认空值是**刻意的**（§6）；`Generation` 侧只认那个接口，不被 `ISerializable → hilog` 拖住。**`StartupSettings`**（与 `WgSettings` 同一个切法，只是管 settings.json 的 `startup` 那一段）：`extends ISerializable`，字段 `autoConnect` / `fixedConnectionId` / `mode` / `lastConnectionId` / `lastMode`，默认值刻意是"什么都不做"（不自动连、跟着上次、没有上次）；**它不定义枚举**——`AutoConnectPolicy` / `StartupModePreference` / `LaunchMode` 都在 `core/vpnlaunch/LaunchModel.ets`，这个文件只做"枚举 ↔ 磁盘小写串"的四个映射函数（`autoConnectPolicyOf/Text`、`startupModePreferenceOf/Text`）外加 `lastLaunchModeOf/Text`，**读写共用那张表**；`lastMode` 的缺值写成**空串**而不是少一个键（文件始终自描述），读回来 `undefined`——"说不出上次的模式"与"上次的模式是某个默认值"是两回事。方向是 `core/config` → `core/vpnlaunch` 单向 import（LaunchModel 那边没有回边，不成环） |
 | `entry/src/main/ets/core/config/ConfigDefs.ts`、`Config.ts`、`ConfigMetadataTypes.ts`、`core/common/SerializableTypes.ts` | 内核配置的 JSON 基元类型 / 内核配置的类与 init 形状（inbound、outbound、router、transport…）/ `ValidMetaDataKey` 白名单与 `MetaDataKey` / `Ctor` · `AbstractCtor` · `extendsBase()`。**这四个留 `.ts` 是因为各自的写法过不了 ArkTS 闸门，规则码逐条列在 §5**——不要"顺手改名" |
-| `entry/src/main/ets/core/vpnlaunch/` | `LaunchModel.ets`：启动内核的**全部决策**，纯逻辑——`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER='<<FDXXX>>'`、`LAUNCH_PAYLOAD_PARAM='params'`、`VPN_ABILITY_NAME='VpnAbility'`、`ILaunchPayload`、`parseLaunchPayload()`（空串 / 解不开 / 顶层不是对象 / `config` 为空都回 `undefined`，任何输入不抛）、`LaunchFailure`、`ILaunchPlan`、`assemble()`（`statsPort` / `directTag` / `proxyTag` 全部取自 `ConfigTags.ets`）；用例在 `LaunchPlan.test.ets`。`VpnLauncher.ets`：起停内核的唯一副作用点——读连接文件、清 `access.log` / `error.log`、组 `Want`、调 `vpnExtension`、重启的 500ms 时序；`start()` 只回 `LaunchFailure`，弹窗归界面，`builder.notes` 只在这里落日志 |
+| `entry/src/main/ets/core/vpnlaunch/` | `LaunchModel.ets`：启动内核的**全部决策**，纯逻辑——`LaunchMode`（FullVpn / WgOnly）、`TUN_FD_PLACEHOLDER='<<FDXXX>>'`、`LAUNCH_PAYLOAD_PARAM='params'`、`VPN_ABILITY_NAME='VpnAbility'`、`ILaunchPayload`、`parseLaunchPayload()`（空串 / 解不开 / 顶层不是对象 / `config` 为空都回 `undefined`，任何输入不抛）、`LaunchFailure`（**含 `ExtensionStartFailed`**：起扩展能力那一次请求没发出去，与之后异步到达的 `KernelEventType.Crashed` 不是一回事，见 §4）、`ILaunchPlan`、`assemble()`（`statsPort` / `directTag` / `proxyTag` 全部取自 `ConfigTags.ets`），加上自动连接那两个枚举与两条决策：`AutoConnectPolicy`（None / Last / Fixed，三态照 Qv2ray 的 `Qv2rayAutoConnectionBehavior`，**但声明顺序是本仓自己的**——它把 FIXED 排在 LAST_CONNECTED 前面）、`StartupModePreference`（FollowLast / WgOnly / Full，**Qv2ray 没有这一维**，别假装参考了它）、`resolveLaunchMode(preference, lastMode)`（FollowLast 且没有上次时退回 WgOnly，与 `Home` 的 `@Local isFullVpn = false` 同一个默认；FollowLast 那一路是 `??` 不是 `\|\|`，`LaunchMode.FullVpn` 的枚举值是 0）、`resolveAutoConnectId(policy, fixedConnectionId, lastConnectionId)`（**空串一律表示"这次不自动连"**，所以"Fixed 但还没选定"与"Last 但没有上次"落到同一个值上）。磁盘上存的是小写串而不是序号，映射在 `core/config/StartupSettings.ets`。用例在 `LaunchPlan.test.ets`。`VpnLauncher.ets`：起停内核的唯一副作用点——读连接文件、清 `access.log` / `error.log`、组 `Want`、调 `vpnExtension`、重启的 500ms 时序；`start()` 只回 `LaunchFailure`，弹窗归界面，`builder.notes` 只在这里落日志。private `launchAndRemember()` = `launch()` → `ConfigManager.rememberLastLaunch()`：**起失败就不推进"上次"**（照 Qv2ray `QvConfigHandler::StartConnection` 的语义，它失败时返回 false 并弹 "Failed to start connection"，`lastConnectedId` 不动）；重启路径上这一步在定时器里，而 `start()` 那时早已返回 |
 | `entry/src/main/ets/core/backup/` | 备份/还原格式与决策（`BackupModel.ets` 纯逻辑 + `BackupStore.ets` 唯一落盘点），细节见其 `README.md`（见 §4 末那半句）。这一层还持有**配置文件名的唯一词汇**（§0.3）。注意 `connections.json`（顶层索引）与 `connections/`（正文目录）只差一个字符：`connectionIdOfConfigPath` 的前缀判定带斜杠所以不会混，改任一个都要确认另一个的判定还成立。索引拆分在这一层的三处落点：`parseSnapshotParts(groupsRaw, connectionsRaw | undefined, issues)` 的合并规则（本体在 `indexSourcesOf()`，与 `ingestRecords` 同一条）、`renderBackupConfigFiles` 写**四份**（`settings.json` 最前，因为谁也不引用它；然后正文 → `connections.json` → `groups.json`）、`BackupStore.listConfigFiles` 的顶层白名单（漏了就是"备份里没有索引、还原后连接全成孤儿"）。`BACKUP_FORMAT_VERSION = 1`、接受区间 `[1,1]`——**加字段不升版本，只有结构本身变了才升** |
 | `entry/src/main/ets/core/sharelink/` | 分享链接导入：`ShareLinkIO.ets`（这一层的**类型与构造器**：`IShareLinkConnection`、三态结果 `IShareLinkDecodeResult`（`ok` / `reason` / `connections` / `notes` / `groupName`，三态必须分得开否则 UI 只能显示"导入失败"）、`rejectLink` / `acceptLink` / `acceptLinks`、注入点 `IBase64Codec` 与 `IShareLinkImporter`。**它不是内部文件**：`SubscriptionModel.ets` 也 import `IBase64Codec` + `IShareLinkDecodeResult`，改它就是同时改两层）、`LinkParsing.ets`（纯：分派判定 + 参数表 + **唯一的 jsonv5 映射** + 命名/端点/白名单公共函数）、各协议解析器 `VMess` / `VMessUrl` / `VLESS` / `Shadowsocks` / `SocksHttp` / `SSD`、`ShareLinkRegistry.ets`（注册表与三态分派）、`ShareLinkSupport.ets`（唯一碰 `util` / `hilog` 的边界，base64 由 `IBase64Codec` 注入；其中的 `ArkTsBase64Codec` 自己补 padding、自己转 base64url，和 `utils/Common.ets` 那个同名函数不是同一条码） |
 | `entry/src/main/ets/core/subscription/` | 组的订阅，两层，切法和 sharelink 一样：`SubscriptionModel.ets` 纯——正文按哪种形状解（含 `://` 走明文逐行、否则先 base64）、跳过空行/注释、`https://` 行给一句人话、按 `groupName` 分桶、产出 `connectionRecordOf(outbound)` 那份"主出站 + 空路由骨架"的正文；base64 与"一行链接怎么解"都是注入的（`IBase64Codec` + `ShareLinkLineDecoder`），所以用例不建 context。`SubscriptionFetcher.ets` 是唯一碰 `@kit.NetworkKit` 的点，失败只返回 undefined，文案归界面。没有独立文件：订阅地址与上次时间在 groups.json 的组记录里。用例在 `SubscriptionModel.test.ets` |
@@ -174,7 +184,7 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 | `entry/src/main/ets/vpn/` | `VpnAbility.ets`：`VpnExtensionAbility`，建 TUN、把 `TUN_FD_PLACEHOLDER` 替换成 `fd:<n>`、`ensureGeoAssets()`（§0.5，起内核之前；**不是冗余调用**，系统设置里直接开 VPN 不经过 EntryAbility）、起停内核、发内核事件；自己 import `libnative.so` 注册 stats 回调（§0.2 ⑥），并用 `parseLaunchPayload()` 挡空配置。`VCoreManager.ets`：`libnative.so` 的 ArkTS 包装——**是它 import native，所以这一层用例进不去**；失败路径是 `catch` → `splitKernelFault(e.message)` → 广播 `KernelEventType.Crashed` → 回 `false`。`KernelFault.ets`：内核错误串按 `>` 拆段、去空白、丢空段，保证广播出去的一定是 `string[]`；它不 import 系统 API 与 native，所以这段判定有 `RuntimeSupport.test.ets` 兜 |
 | `entry/src/ohosTest/ets/testrunner/OpenHarmonyTestRunner.ts` | 设备侧跑用例的 runner（`@ohos.application.testRunner` 实现）：注册 AbilityMonitor，再用 `executeShellCommand('aa start -b <bundle> -a TestAbility -m <module>')` 起 TestAbility。**它是 `.ts` 且不要改名**，理由见 §5 |
 | `entry/src/main/ets/utils/` | `Common.ets`：`KernelEventType`、`KernelEvent`（`message: string[]`，就是 `splitKernelFault` 出来的那份）、`Stat`（native stats payload 的第二份定义，§0.2 ⑥）、`Constants`（两个进程内事件名）、`Utils.isUnsignedDecimal`（有调用点：Home 与 Settings 的端口/数值校验）、`Utils.base64Decode`（**没有调用点**，真正在用的是 sharelink 的 `ArkTsBase64Codec`，别改一个当两个）——带 `@kit.ArkTS`，所以不进纯层。`Logging.ets`：`Logger.Info/Warn/Error` + 组件级 TAG。`CommonEventUtils.ets`：进程内事件总线（内核状态、统计速率） |
-| `entry/src/main/cpp/`、`3rdparty/module_filter_list/`、`docs/`、`tools/` | 前者是 `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物，见 §0.1）、`types/libnative/`；后者是 vendored 本地 HAR 模块（**tracked**，27 个文件），不要顺手做全仓库风格改造。`docs/` 与 `tools/` **都未跟踪**（`git status` 回 `?? docs/`、`?? tools/`），新克隆没有——不要把里面的内容或那两个脚本当成共同前提；`tools/` 的用法在 §2 |
+| `entry/src/main/cpp/`、`3rdparty/module_filter_list/`、`docs/`、`tools/`、`reference/` | 前者是 `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物，见 §0.1）、`types/libnative/`；后者是 vendored 本地 HAR 模块（**tracked**，27 个文件），不要顺手做全仓库风格改造。`docs/`、`tools/` 与 `reference/`（Qv2ray 源码，只当对照物读，本仓不构建它）**都未跟踪/gitignored**（`git status` 回 `?? docs/`、`?? tools/`，`reference/` 在根 `.gitignore` 里），新克隆没有——不要把里面的内容或那两个脚本当成共同前提；`tools/` 的用法在 §2 |
 
 ## 4. 关键流程（改之前先顺着走一遍）
 
@@ -185,8 +195,23 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 作为 `want.parameters[LAUNCH_PAYLOAD_PARAM]` → `vpnExtension.startVpnExtensionAbility()` → `VpnAbility.doCreateVpn()` 建 TUN 并替换 fd → `VCoreManager.StartVCore()` → `native.startVCore()`。
 
 要点：
-- 界面只剩按钮和弹窗：`VpnLauncher.start()` 用 `LaunchFailure` 说明缺了什么，`HomeDetail` 按它选
-  `err_no_connection_selected` / `err_config_unreadable`。装配的决策部分有 `LaunchPlan.test.ets` 兜着，其余只有真机能验到底（§7.6）。
+- 界面只剩按钮和弹窗：`VpnLauncher.start()` 用 `LaunchFailure` 说明缺了什么，`HomeDetail.startFailureMessage`
+  逐成员选 `err_no_connection_selected` / `err_config_unreadable` / `err_kernel_start_failed`
+  （`ExtensionStartFailed` 与 default 都落最后那条）。装配的决策部分有 `LaunchPlan.test.ets` 兜着，其余只有真机能验到底（§7.6）。
+- **"上次成功启动的是哪一条、用什么模式"由这条链的尾巴推进**：`launchAndRemember` 在 `startExtension()` 之后
+  `await ConfigManager.rememberLastLaunch(connId, mode)`，而 `startExtension` 的布尔只表示
+  **`startVpnExtensionAbility` 没抛**（请求发出去了），不是"内核起来了"——内核起了又崩走 `KernelEventType.Crashed`
+  那一路，`lastConnectionId` 那时已经写下去了。三条提前返回（没选中 / 配置读不出 / 装配失败）与发请求失败都**不推进**它，
+  这是照 Qv2ray 的语义（`ConfigHandler.cpp:309-326` 的 `QvConfigHandler::StartConnection`：起失败返回 false，
+  `GlobalConfig.lastConnectedId` 不动；本机那份对照物在 `reference/Qv2ray/`，**gitignored、新克隆没有**）。
+  **`isRestarting` 那条也记**，记的步骤跟着 `launch` 一起挪进 500ms 定时器。
+- **另一个调用点是首页的自动连接**（设置页"启动行为"那一栏，`StartupSettings` 的 `autoConnect` / `mode`）：
+  `Home.aboutToAppear` 末尾 `void this.autoConnectOnStartup()` → `await ConfigManager.whenLoaded()`
+  → `resolveLaunchMode(startup.mode, startup.lastMode)` 并**无条件**写回 `this.isFullVpn`（详情页那个按钮的标签取自它，
+  不一致就会"自动连的是 WgOnly、按钮上写着 Full"）→ `resolveAutoConnectId(...)` → 已经在跑就什么都不做、
+  索引里没有那条就弹 `err_startup_connection_missing` 并**刻意不清掉那个 id**（"索引里没有"不能当"这条连接没了"的证据，
+  索引本身可能正读不出）→ 选中它 + `VpnLauncher.start(connId, mode, false)`。放这里而不是 `EntryAbility.onCreate`
+  的理由是它要弹窗、而 onCreate 里没有任何 UIContext 可用。三个下拉的取值与 in-flight 保护在 §3 的 Settings 那一行。
 - 必须同源：`TUN_FD_PLACEHOLDER`（定义在 `LaunchModel.ets`，写侧 `assemble()` → `addTunInbound`，替换侧
   `VpnAbility.doCreateVpn`）、`LAUNCH_PAYLOAD_PARAM`（写侧 `VpnLauncher`、读侧 `VpnAbility.parseStartParams`）、
   `VPN_ABILITY_NAME`（起停两处 + EntryAbility 的 wantAgent + `module.json5`）——哪一处退回成字面量就是"参数读不到"。
@@ -203,8 +228,8 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 
 ```
 groups.json                # 只有分组（含该组的 subscription 槽）；读侧仍认那段 legacy connections
-connections.json           # 连接索引（id / name / metadata）——从 groups.json 拆出来的那一份
-settings.json              # WireGuard 参数
+connections.json           # 连接索引（id / name / tags / metadata）——从 groups.json 拆出来的那一份
+settings.json              # 两段：{ wireguard: {…7 个字段}, startup: {autoConnect, fixedConnectionId, mode, lastConnectionId, lastMode} }
 connections/<connId>.json  # 每个连接一份完整内核配置
 backup.json                # 备份模块写的自描述快照
 ```
@@ -214,8 +239,17 @@ backup.json                # 备份模块写的自描述快照
 吞成"整份 groups.json 读不出"，`seedDefaultGroups` 补两个空组，而紧接着的 `saveConfigurations()` 把空配置写回磁盘：用户的
 分组在第二次启动时全没、正文全成孤儿。
 
+**settings.json 现在是第二个走同一条手法的文件**：老形状（那七个 WireGuard 字段直接摆顶层）读侧继续认，写侧只写新形状，
+`saveConfigurations()` 那一步就是老→新形状的执行点（判据 `IIngestFlags.settingsShapeOutdated`，三条守卫见 §3 的
+ConfigManager 那一行）。两段**各自**解析各自兜默认值，所以一段坏掉只丢那一段；但**整份读不出仍然是全丢**，
+那一路走的是"两份都保留内置默认值"，而且那种情况下 `settingsShapeOutdated` 是 false（不会拿默认值去盖磁盘）。
+settings.json 有三个写入者（`saveWireGuardSettings` / `saveStartupSettings` / `rememberLastLaunch`），
+三个都经 `renderSettingsRecord(wireGuard, startup)` 渲染**整份记录**再交给 `applyChanges`——少带一份就是另一段被抹成默认值。
+
 界面靠 `ConfigManager.onChanged(listener)` 刷新；两条时序别混：`loadConfigurations()` 不通知、`reloadConfigurations()` 通知。
-返回值布尔一律表示"落盘是否成功"，不是"内存改没改"；`saveWireGuardSettings()` 只在写成功后才推进内存（失败要留旧值）。
+返回值布尔一律表示"落盘是否成功"，不是"内存改没改"；`saveWireGuardSettings()` / `saveStartupSettings()` /
+`rememberLastLaunch()` 三个都只在写成功后才推进内存（失败要留旧值，而 `rememberLastLaunch` 失败只有一行日志——
+它是在启动成功之后被 await 的，抛出去就等于"内核起来了、但记一笔失败让整条启动路径报错"）。
 批量导入是"每组一次性读出正文（`readGroupContents`）→ `planImport` 匹配 → 一次写盘"：第一趟只按 `identityKeyOf` 做身份
 认同、不改状态，第二趟按 身份 → 名字（本批一次性，`allowsNameReuse` 控制，所以同名的 IPv4/IPv6 两条各留一条）→
 本批刚建的同身份 三级匹配；匹配只看内存里的 `planned`，与写盘调度无关，索引只写一次。时间戳由调用方传（`planImport`
@@ -235,7 +269,9 @@ backup.json                # 备份模块写的自描述快照
 ### 备份与还原
 两条入口（Settings 页的导出/导入、系统级 `EntryBackupAbility`）共用 `core/backup/` 的格式与决策：问题码、还原策略、
 `collectBackupSnapshot` / `decodeBackupEnvelope` / `writeConsolidatedBackup` / `restoreSystemBackup` / `isGroupsFileUsable`
-全在 `entry/src/main/ets/core/backup/README.md`——改这块之前必读，但那份 README 里讲连接 tag 的段落对应的是 §8 那支未提交的改动。
+全在 `entry/src/main/ets/core/backup/README.md`——改这块之前必读。**settings.json 在备份层是不透明 object**：形状从
+一层扁平改成 `{ wireguard, startup }` 两段时备份层一个字没改、`BACKUP_FORMAT_VERSION` 也没升（`snapshot.settings` 原样进出，
+`renderBackupConfigFiles` 照抄），所以别因为形状变了就去找"要动备份层的地方"。
 
 ## 5. 代码约定
 
@@ -256,7 +292,9 @@ backup.json                # 备份模块写的自描述快照
   `arkts-no-definite-assignment`（`xxx!: T`）/ `arkts-no-untyped-obj-literals` / `arkts-no-noninferrable-arr-literals`；
   ③ `SerializableTypes.ts` — `arkts-no-ctor-signatures-funcs` / `arkts-no-any-unknown` / `arkts-no-is` /
   `arkts-no-intersection-types`；④ `ConfigMetadataTypes.ts` — `arkts-no-as-const` / `arkts-no-aliases-by-index` /
-  `arkts-no-type-query`。这条界线**按文件生效**：定义挪到 `.ets`，规则就落到所有消费者头上——改后缀要看它的服务面。
+  `arkts-no-type-query`。`entry/src/main/ets` 下 tracked 的 `.ts` 其实是**五个**，第五个是 `core/config/ConnectionTags.ts`，
+  它留下的理由**不是**过不了闸门而是"纯 `.ts` 一律不 import `.ets`"（那样就把 hilog 拖进来了），所以它照样受 lint 管、
+  并且现在贡献着 §2 那 8 条里的 1 条。这条界线**按文件生效**：定义挪到 `.ets`，规则就落到所有消费者头上——改后缀要看它的服务面。
   `testrunner/OpenHarmonyTestRunner.ts` 也是 `.ts`，那是另一回事：`aa test` 里那个类名是**按字符串**传给设备的，改名不会
   报错、只会让真机那条命令找不到 runner，它又在 lint 的 `ignore` 里，唯一闸门是 `build --modules entry@ohosTest`。
 - 文案进资源：`entry/src/main/resources/base/element/string.json`（默认）与 `entry/src/main/resources/zh_CN/element/string.json`
@@ -295,13 +333,24 @@ backup.json                # 备份模块写的自描述快照
    `restoreSystemBackup` 的 reset 分支，就要 `ConfigModel.test.ets`（两份索引的往返、legacy 回退、以 `connections.json`
    为准、坏一份不带崩另一份）+ `ConfigManager.test.ets`（真实目录上的迁移不丢索引、落盘顺序）+ `BackupModel.test.ets`
    （快照摊出来的两份文件的合并与渲染）+ `BackupStore.test.ets`（收集带得上索引、reset 删三件）——纯层钉规则，沙箱层钉它落到磁盘上。
+   **改 settings.json 的形状是三个用例文件一起过**：`ConfigModel.test.ets`（双形状读、一段坏不带崩另一段、认不出的枚举
+   退回默认、`renderSettingsRecord` 收两份）+ `ConfigManager.test.ets`（老形状冷启动迁移、新形状一个字节都不重写、
+   存一段不抹掉另一段、`rememberLastLaunch` 值没变不写盘）+ `BackupModel.test.ets`（新形状在信封里原样进出、
+   `renderBackupConfigFiles` 照抄、没有 settings 段时不编一个）。`BackupStore.test.ets` 不必动——settings.json 对它是
+   白名单里的一个不透明文件；枚举 ↔ 磁盘串那几个映射函数（`StartupSettings.ets`）**没有自己的用例**，
+   它靠上面这些从 settings.json 正文出发的断言间接兜着。
 5. 启动装配：改 `LaunchModel` / `Generation` 时 `LaunchPlan.test.ets` 要过——它钉住了占位符、与 `ConfigTags.ets` 的同源
-   关系、`LaunchMode` 决定的出站顺序和规则顺序。这层要保持不 import 系统 API：引进 `fs` / `hilog` 就等于失去意义。
+   关系、`LaunchMode` 决定的出站顺序和规则顺序，现在还包括 `autoConnectPolicyTest` 那组（`resolveAutoConnectId` /
+   `resolveLaunchMode` 的真值表）。**"上次"的落盘那一半不在纯层**：`rememberLastLaunch` 的行为只有
+   `ConfigManager.test.ets` 钉得住，而 `Home.autoConnectOnStartup` 整段没有自动化覆盖（§8）。这层要保持不 import 系统 API：
+   引进 `fs` / `hilog` 就等于失去意义。
 6. VPN 运行时：必须验真实设备上的 **启动 / 停止 / 内核报错** 三条路径（`devecocli run` + `devecocli log --crash`），静态
    检查不能替代它；装配的决策部分有用例兜着，但"内核真的起不起来"没有自动化覆盖。**启动与停止这两条已经在真机上验过**
    （详情页的"重启"/"启动"/"停止"三个按钮，状态在 `已启动` ↔ `已停止` 之间正确翻转，`:vpn` 进程随之出现/消失，
    `error.log` 为空且直连流量在跑——即 geo 直连规则命中）；**仍未验的是"内核启动失败"那一条**（要人为造一次失败，
-   例如指一个读不出的端口），别把它算成已覆盖。看不见设备的那类 shell 走 `tools/devshell.py`（用法在 §2 真机那一节）。
+   例如指一个读不出的端口），别把它算成已覆盖；**"启动行为"那一整段也仍未在真机上验过**（§8）：要验的两条是
+   "打开应用 → 首页加载完 → 自动连上上次那条、并且模式与详情页按钮上写的一致"与"设成固定连接后把那条删掉 →
+   弹一次 `err_startup_connection_missing`"。看不见设备的那类 shell 走 `tools/devshell.py`（用法在 §2 真机那一节）。
    要重看冷启动就先 `stop`（`aa force-stop -b <bundle>`）再起：这一对**实跑过了**，设备上正跑着用户的 VPN 时它不会
    自动把 VPN 带回来，得起完自己点一次启动。`devecocli run` 会重装（`--uninstall` 是先卸载再装）；**`hdc install -r`
    这种覆盖安装不带走 `<filesDir>/config-debug/` 那份用户配置**（实测：重装后 `connections.json` / `groups.json` 还在、
@@ -312,12 +361,40 @@ backup.json                # 备份模块写的自描述快照
 
 ## 8. 已知可疑点（照实说明，不要顺手"规范化"）
 
-- 工作区当前有一支**未提交**的改动：`git status --short` 回 `M core/config/ConfigModel.ets`、`M core/config/Connection.ets`、`M core/backup/BackupModel.ets`、三个用例文件 `M`，以及未跟踪的 `core/config/ConnectionTags.ts`——那支是给连接索引加标记的。
-  **本文按 HEAD 的形状写**：§0 / §3 / §4 里"索引条目是 `id` / `name` / `metadata`""`planUpdateContent` 只写正文"这类说法，
-  读之前先跑一次 `git status`；那支提交了就去核对代码，别只信这里。
+- 工作区当前有一支**未提交**的改动，就是"启动行为"这一支：`git status --short` 回 `M core/config/ConfigManager.ets`、
+  `M core/config/ConfigModel.ets`、`M core/vpnlaunch/LaunchModel.ets`、`M core/vpnlaunch/VpnLauncher.ets`、
+  `M pages/Home.ets`、`M pages/Settings.ets`、`M pages/components/HomeDetail.ets`、两份 `string.json`、四个用例文件 `M`，
+  以及未跟踪的 `core/config/StartupSettings.ets`。**本文按这一支落地之后的形状写**（§0.3 / §3 / §4 里 settings.json 的两段、
+  `renderSettingsRecord` 收两份、`AutoConnectPolicy` 那些都以工作区为准）。它提交之后要重新核对一遍，别只信这里。
+  顺带记一条**已经过期过一次**的说法：上一支（给连接索引加 `tags`，`661e6c6`）**已经提交**，所以本文里
+  "索引条目是 `id` / `name` / `tags` / `metadata`"说的是 HEAD；`ConnectionTags.ts` 也已经是 tracked 文件（§5）。
 - `core/common/SerializableTypes.ts` 那 **5 条 lint 告警是已知未修项**（§2 清单里的 ②–⑥），不是新引入的，也没有变成错误：
   那份文件的形状**天生要 `any`**（`Ctor` / `AbstractCtor` 就是 `new (...args: any[]) => T`，`extendsBase` 靠原型链判），
   收紧它要连着动 `ISerializable` 的使用面——五个子类加 `parseRecordText` 的分派都在那条链上。这里只登记。
+- **自动连接那条真机路径没有任何自动化覆盖**：`Home.autoConnectOnStartup()` 整段（等 `whenLoaded`、把模式写回
+  `isFullVpn`、"索引里没有就弹窗"、双栏下补详情页、`KernelEventType.Started` 时跳过）都只在界面上，而 `pages/` 不进用例。
+  纯层钉住的只是那两个 `resolve*` 的真值表（`LaunchPlan.test.ets` 的 `autoConnectPolicyTest`）与落盘那一半
+  （`ConfigManager.test.ets`）——**"这两半接起来对不对"没有用例**，只有 §7.6 那两条手测。同样地，
+  `LaunchFailure.ExtensionStartFailed` **在真机上一次都没被触发过**（要造一次失败：`startVpnExtensionAbility` 抛），
+  所以"它真的弹出 `err_kernel_start_failed`"是读代码得出的结论。
+- **重启路径上的启动失败只有日志、没有弹窗**：`start(…, isRestarting: true)` 把真正的那一次交给 500ms 定时器之后
+  **就已经 `return {}` 了**，那条路上的成败只剩 `launchAndRemember` 里的一句 `Logger.Error`，调用方拿到的是"没有 failure"。
+  要修得把那个定时器改成可 await 的（改时序）。别把那个 `{}` 读成"起来了"。
+- **"上一次成功启动"其实是"起扩展的请求发出去了"**：`rememberLastLaunch` 的触发条件是 `startExtension()` 返回 true，
+  而那只代表 `startVpnExtensionAbility` 没抛（§4）。内核随后立刻崩掉，`lastConnectionId` / `lastMode` 也已经被写进
+  settings.json——下一次自动连接会照着它再连一次同一条。这是刻意的取舍（照 Qv2ray 的 `lastConnectedId`），
+  但别把字段名当成"上次真的连上了"的证据。
+- **同一档位在文案上有两处同值字面量**：详情页按钮的 `btn_full_vpn` / `btn_wg_only` 与设置页下拉的
+  `startup_mode_full` / `startup_mode_wg_only` 是四个独立的键、**两两同值**（base 里都是 `Full` / `WG Only`，
+  zh_CN 里都是 `全局代理` / `仅 WG`）。改一个词就得改两个（两份 `string.json` 都要），否则同一个档位在
+  按钮上和下拉里显示成两个词。`resolveLaunchMode` 没有上次时退回 WgOnly
+  与 `Home` 的 `@Local isFullVpn = false` 也是同一个默认值写在两处——不一致的表现是"没记住的时候自动启动的模式
+  与手动点一次不一样"，而那只能在真机上发现（`LaunchPlan.test.ets` 钉住的是前者）。
+- **自动连接发现那条连接不在索引里时，刻意不清掉 settings.json 里的那个 id**：`ConfigManager.getConnection(id)`
+  回 undefined 就弹一次提示然后什么都不做。理由是"索引里没有"不能当"这条连接没了"的证据——索引本身可能正读不出来
+  （§0.4 的双读回退），拿它去改磁盘就等于让一次读盘失败永久删掉用户的一个选择。**代价是已知的**：系统级还原的
+  reset 分支删的是 `groups.json` / `connections.json` / `backup.json`、**留着 settings.json**，所以"推倒重来"之后
+  会再弹一次同样的提示。弹窗每进程只弹一次（`autoConnectRunning` 挡着），不是每帧一次。
 - 配置的**写失败仍然只记日志、不上报**：`ConfigManager.applyChanges` 的布尔只来自写计划里那几个文件有没有写成功，删除失败
   连布尔都不影响。所以引用链上仍然可能断一节："groups.json 引用了一个不在 connections.json 里的 id"由备份模块事后报成
   `unknown_connection`，"connections.json 引用了一个不存在的连接正文"报成 `missing_connection_config`；两份索引部分失败还会

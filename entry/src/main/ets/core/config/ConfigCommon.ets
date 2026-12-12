@@ -91,30 +91,62 @@ async function writeDirectly(content: string, filePath: string): Promise<boolean
 }
 
 /**
- * 原子替换写：<目标>.tmp → 写 → fsync → close → rename 原子换名（照 core/geo/GeoStore.ets 的
+ * 每一次写要一个**自己专用**的中间文件名。
+ *
+ * 固定名 `<目标>.tmp` 在"同一时刻只有一个写入者"的前提下够用，而那个前提已经不成立了：
+ * 迁移那一次冷启动上，`ConfigManager.saveConfigurations()`（写 settings.json）与自动连接
+ * 尾部的 `rememberLastLaunch()`（**也**写 settings.json）可能并发，两者共用同一个 tmp 就会
+ * 出两种坏法，而且都是静默的：
+ * - A 先 rename 之后 tmp 已经不在目标旁边了，B 的 `renameSync` 拿到 ENOENT → 回 false，
+ *   调用方只看到一行日志（"记住上次失败"/"启动设置没存上"），而用户看到的是一次莫名失败；
+ * - 更坏的一种是 B 的 open(TRUNC) 落在 A 写完、rename 之前：B 把 A 的内容截掉重写，
+ *   于是 **A 的 rename 成功、但换上去的是 B 的正文**；两份长度不同时还可能拼出混合正文。
+ * 加序号让两次写各用各的 inode，上面两条都不成立。序号是进程内单调递增的，
+ * 同一个文件的两次并发写一定拿到不同的名字。
+ *
+ * **代价要说清楚**：进程在 open 与 rename 之间被杀时留下的残件从此不会自愈——固定名下一个
+ * 进程会用 TRUNC 把它覆盖掉，而带序号的残件谁也不认，只能留在配置目录里。
+ * 这是刻意接受的：顶层白名单（BackupStore.listConfigFiles）不看它们，读侧按名字取文件也不看，
+ * 而"为残件加一段清理"会把一个纯写入函数变成还要管目录形状的东西。
+ */
+let tmpSerial = 0;
+
+function nextTmpPath(filePath: string): string {
+    tmpSerial += 1;
+    return `${filePath}.tmp.${tmpSerial}`;
+}
+
+/**
+ * 原子替换写：<目标>.tmp.<序号> → 写 → fsync → close → rename 原子换名（照 core/geo/GeoStore.ets 的
  * writePresetToTarget）。为什么必须换掉原先的 open(WRITE_ONLY|CREATE|TRUNC) → write：
- * 这里是两份索引（connections.json / groups.json）唯一的落盘点，而冷启动的 EntryAbility
- * **每次启动都无条件回写一次**（那一步同时是老格式 → 新格式的迁移执行点）。TRUNC 到 close
- * 之间是一个非原子的截断窗口，进程在窗口期被杀（系统回收、用户划掉任务）就留下一份截断或
- * 空的 JSON；下一次启动整份被 parseRecordText 吞成 undefined，兜底组补上、空配置又被写回
- * 磁盘——"偶尔启动配置列表为空"就是这么来的。rename 是 POSIX 原子换名，读者永远只看到
- * 完整的一份；fsync 保证 rename 之前内容已落盘（rename 保证的只是换名原子，不是持久化——
- * 少了它，断电可能在 rename 之后留下一份短了一截的目标）。契约不变：失败只记日志回 false。
+ * 这里是两份索引（connections.json / groups.json）与 settings.json 唯一的落盘点，而冷启动的
+ * EntryAbility **每次启动都无条件回写一次**（那一步同时是老格式 → 新格式的迁移执行点）。
+ * TRUNC 到 close 之间是一个非原子的截断窗口，进程在窗口期被杀（系统回收、用户划掉任务）
+ * 就留下一份截断或空的 JSON；下一次启动整份被 parseRecordText 吞成 undefined，兜底组补上、
+ * 空配置又被写回磁盘——"偶尔启动配置列表为空"就是这么来的。rename 是 POSIX 原子换名，
+ * 读者永远只看到完整的一份；fsync 保证 rename 之前内容已落盘（rename 保证的只是换名原子，
+ * 不是持久化——少了它，断电可能在 rename 之后留下一份短了一截的目标）。
+ * 契约不变：失败只记日志回 false。
+ *
+ * **中间名带序号**（见 nextTmpPath）：同一个目标可以被并发写，固定名会让其中一次静默失败、
+ * 甚至让另一次把对方的正文换上去。**同一次调用里写 → fsync → rename 三步用的必须是同一个名字**
+ * ——它是下面那个局部 const，不要在任何一步重新拼。
  *
  * **:// 开头的路径退回直写**（writeDirectly）：DocumentViewPicker.save() 给的是
  * file://docs/... 这类 URI，全仓唯一把非沙箱路径交给这里的调用方是 BackupStore 的
  * exportBackupToUri。SDK 对 rename/renameSync 的路径参数只承诺"应用沙箱路径"，
- * URI 上能不能 rename、能不能在 URI 旁边建 `.tmp` 兄弟文件都没有承诺——与其赌，不如
+ * URI 上能不能 rename、能不能在 URI 旁边建中间文件都没有承诺——与其赌，不如
  * 退回旧行为。这里的代价说得清：导出是**单文件、一次写成、随后交给系统**，没有并发
  * 读者依赖原子性，截断窗口最坏也就是一次导出失败（有 toast、不丢配置）。钉住这条
- * 分支选择的用例在 ConfigManager.test.ets（writes_a_picker_uri_shape_path_...）。
+ * 分支选择的用例在 ConfigManager.test.ets（writes_a_picker_uri_shape_path_...）——
+ * 注意那条用例的判别器与中间名的**具体形状**有关，改命名规则要连它一起看。
  */
 export async function writeTextFile(content: string, filePath: string): Promise<boolean> {
     if (filePath.includes('://')) {
         return writeDirectly(content, filePath);
     }
 
-    const tmp = filePath + '.tmp';
+    const tmp = nextTmpPath(filePath);
     const buffer = encodeToBuffer(content);
 
     try {

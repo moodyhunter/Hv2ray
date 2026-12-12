@@ -31,7 +31,7 @@
 <filesDir>/config/            # debug 构建下这个目录名是 config-debug/
 ├── groups.json               # 分组（含该组的 subscription 槽）；顶层只有 groups 这一段
 ├── connections.json          # 连接索引（id、name、tags、metadata）——从 groups.json 拆出来的那一份
-├── settings.json             # WireGuard 设置
+├── settings.json             # 两段设置：`wireguard`（那 7 个字段）+ `startup`（自动连接与启动模式）
 ├── connections/<connId>.json # 每个连接一份完整 v2ray 配置
 └── backup.json               # 本模块写的合并快照（见第 4.2 节）
 ```
@@ -94,15 +94,24 @@
       }
     ],
     "settings": {
-      "privateKey": "kW8...",
-      "peerPublicKey": "cJ9...",
-      "peerEndpoint": "198.51.100.7:51820",
-      "localIp": "100.64.0.2/32",
-      "mtu": 1420,
-      "keepaliveInterval": 25,
-      "routes": [
-        "100.64.0.0/10"
-      ]
+      "wireguard": {
+        "privateKey": "kW8...",
+        "peerPublicKey": "cJ9...",
+        "peerEndpoint": "198.51.100.7:51820",
+        "localIp": "100.64.0.2/32",
+        "mtu": 1420,
+        "keepaliveInterval": 25,
+        "routes": [
+          "100.64.0.0/10"
+        ]
+      },
+      "startup": {
+        "autoConnect": "last",
+        "fixedConnectionId": "",
+        "mode": "followLast",
+        "lastConnectionId": "aB3xK9qL",
+        "lastMode": "wgOnly"
+      }
     }
   }
 }
@@ -118,11 +127,24 @@
 | `appVersion` | object | 生成这份备份的应用版本（`code` = versionCode，`name` = versionName）。用于还原决策，见第 5 节。 |
 | `snapshot.groups[]` | array | `{ id, name, connections: string[] }`，与运行期 `IGroup` 同构。 |
 | `snapshot.connections[]` | array | `{ id, name, metadata, tags, config? }` —— 就是连接索引那一层加上一份正文。`metadata` 是 `connections.json`（老配置里是 `groups.json` 内联的那段索引）里那份元数据原样搬运；`tags` 是索引条目上那组 `{ type, value }`，本层当**不透明结构**原样搬运、不做归一化（去重、排序、空值丢弃都归配置层的 `ConnectionTags.normalizeTags`），读不到就当空数组——**必须显式读出来**，`parseSnapshotParts` 是重建对象，不读的字段还原时就没了；`config` 是 `connections/<id>.json` 的内容，缺文件时该字段缺失（而不是写空对象）。 |
-| `snapshot.settings` | object | `settings.json` 原样搬运。 |
+| `snapshot.settings` | object | `settings.json` **原样搬运**：整个顶层对象照抄进去、照抄回来，本层不看里面有任何一个键。当前它是 `{ wireguard: {…}, startup: {…} }` 两段（"启动行为"那一支改的），而**本层一个字没改**——形状怎么变都不影响这里，见本节末尾那段。 |
 
 **没有 schema 迁移层，因为不做有损反序列化**：`metadata` / `config` / `settings` 都按 `object` 搬运，`tags` 按 `object[]` 原样搬运，Hv2ray 不认识的字段也照样带回来。所以新增字段不需要升版本；只有**结构本身**变了才需要升 `version` 并在这里加读取分支。
 这一版就按这条规则处理：连接索引从 `groups.json` 拆到独立的 `connections.json`，**信封里 `snapshot` 的字段一个字没变**，变的只是它在磁盘上摊成几个文件——所以 `BACKUP_FORMAT_VERSION` 没有升，新老备份文件之间不需要任何转换。
-再下一版（连接 tag 那一支，工作区里还未提交）按的是同一条规则：它给 `snapshot.connections[]` 的条目加了一个 `tags` 字段——读不到给空数组、写侧始终以数组落盘，所以是**加字段**而不是改结构，`BACKUP_FORMAT_VERSION` 仍然是 1（`BackupModel.ets:23-25`：写 1，接受区间 `[1, 1]`）。
+再下一版（连接 tag 那一支）按的是同一条规则：它给 `snapshot.connections[]` 的条目加了一个 `tags` 字段——读不到给空数组、写侧始终以数组落盘，所以是**加字段**而不是改结构，`BACKUP_FORMAT_VERSION` 仍然是 1（`BackupModel.ets:23-25`：写 1，接受区间 `[1, 1]`）。
+
+**settings.json 换了形状，而备份层因此什么都没做**——这条要专门说清楚，免得下一个人以为改形状就得动这里。
+`snapshot.settings` 的类型是 `object`，`collectBackupSnapshot` 把 `settings.json` 的正文整份读进来当它、
+`renderBackupConfigFiles` 再把它整份写回去，中间没有任何按键取值的代码。所以 settings.json 从"顶层直接是 7 个 WireGuard 字段"
+改成 `{ wireguard: {…}, startup: {…} }` 两段之后：老备份文件（扁平的那一份）与新备份文件（嵌套的那一份）**都能原样进出**，
+`BACKUP_FORMAT_VERSION` 不用升，`BackupModel` / `BackupStore` 一行都没改。形状的判定全在配置层
+（`ConfigModel` 的 `SettingsRecordRoot`：顶层有没有 `wireguard` 这个键就是"这一份是老形状"的唯一判据，
+冷启动 load 紧接 save 把老形状写成新形状）。**连带的一条**：还原是覆盖语义，所以拿一份老备份还原会把 settings.json
+换回老形状，而**还原这一步不迁它**——`importBackupFromUri` 收尾调的是 `ConfigManager.reloadConfigurations()`，
+那只 clear + load + 通知，不写盘。文件会一直停在老形状直到下一次冷启动的 `saveConfigurations()`；期间读侧照常认它
+（`SettingsRecordRoot` 的回退通道），所以不会卡住，但别在这中间去比对文件的字节形状。
+上面那份示例刻意写成**嵌套的**新形状：备份侧任何"按顶层字段名取值"的写法都会在往返之后露出来。老形状据理也原样进出，
+但那一句是读代码得出的结论、**没有夹具钉着**（`BackupModel.test.ets` 的 `sampleSettings()` 只有新形状那一份）。
 
 `decodeBackupEnvelope()` 的判定顺序（任一不通过就返回 fatal issue，不给半成品）：
 
@@ -283,7 +305,7 @@ groups.json 里本来就没有 `connections` 段，那才是常态，必须判�
 
 | 位置 | 覆盖 | 要不要设备状态 |
 | --- | --- | --- |
-| `../../../../ohosTest/ets/test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑；索引的两个来源（只读 legacy、只读 `connections.json`、两份都在时以新文件为准、两份都缺就是空索引）、渲染出的那份清单与写序、坏掉的 `connections.json` 不连带废掉 `groups.json`、缺这个文件不算 issue | 不要：只调用 `BackupModel` 的函数 |
+| `../../../../ohosTest/ets/test/BackupModel.test.ets` | 格式、修复、映射、还原决策等纯逻辑；索引的两个来源（只读 legacy、只读 `connections.json`、两份都在时以新文件为准、两份都缺就是空索引）、渲染出的那份清单与写序、坏掉的 `connections.json` 不连带废掉 `groups.json`、缺这个文件不算 issue、**settings.json 新形状（两段嵌套）在信封里原样进出、`renderBackupConfigFiles` 照抄它、groups.json 里没有 settings 段时快照的 settings 是空的** | 不要：只调用 `BackupModel` 的函数 |
 | `../../../../ohosTest/ets/test/BackupStore.test.ets` | 真实沙箱文件的收集（白名单收得到 `connections.json`）、快照写入、修复/保留/重置（reset 删 `groups.json` + `connections.json` + `backup.json`）、`isGroupsFileUsable` 对没有 connections 段的 groups.json 仍判可用、以及经过 `ConfigManager` 的端到端导出导入 | 要 |
 
 两个文件都在测试模块里，跑法一样：`devecocli build --modules entry@ohosTest` 编译，

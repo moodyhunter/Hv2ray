@@ -63,6 +63,25 @@ export enum LaunchFailure {
     NoConnectionSelected,
     /** 连接文件不存在或读不出、解不开。 */
     ConfigUnreadable,
+    /**
+     * 起 VPN 扩展能力的那一次**请求没发出去**（`vpnExtension.startVpnExtensionAbility` 抛了），
+     * 所以配置装配得再好也没有任何东西被启动。
+     *
+     * **与之后异步到达的 `KernelEventType.Crashed` 不是一回事**：那一条是"扩展能力起来了、
+     * 内核也起了、然后它自己崩了"，由 VpnAbility 经 CommonEventUtils 广播，界面那边单独弹一个
+     * 带内核错误串的弹窗；这一条是"根本没起来"，只能由 `VpnLauncher.start()` 的返回值告诉调用方。
+     * 两者都会表现成"VPN 没连上"，但归因与文案不同，合成一个成员就会丢信息。
+     *
+     * 加这个成员的原因是 F1：`startExtension()` 早就把失败折成了 false，可
+     * `launchAndRemember()` 返回 void、`start()` 无条件 `return {}`，于是调用方拿到
+     * `failure === undefined`——`Home.autoConnectOnStartup` 会为一次没发出去的请求打一条
+     * "auto connected" 的日志。对照 Qv2ray 的 `QvConfigHandler::StartConnection`：它返回 false
+     * 并弹 "Failed to start connection"。
+     *
+     * **重启路径上报不到这里**：`start(…, isRestarting: true)` 在把真正的那一次交给 500ms 定时器
+     * 之后就已经返回 `{}` 了，那条路上的失败只剩日志（见 VpnLauncher.launchAndRemember 的注释）。
+     */
+    ExtensionStartFailed,
 }
 
 export interface ILaunchPlan {
@@ -107,6 +126,81 @@ export function parseLaunchPayload(raw: string | undefined): ILaunchPayload | un
     } catch (error) {
         return undefined;
     }
+}
+
+/**
+ * 自动连接用哪条连接。三态是照 Qv2ray 的 `Qv2rayAutoConnectionBehavior` 来的
+ * （reference/Qv2ray/src/base/models/QvSettingsObject.hpp：AUTO_CONNECTION_NONE /
+ * AUTO_CONNECTION_FIXED / AUTO_CONNECTION_LAST_CONNECTED）。
+ *
+ * **声明顺序与它的不一样**（它把 FIXED 排在 LAST_CONNECTED 前面，这里是 None / Last / Fixed），
+ * 顺序按本仓的契约定死了：对照着 Qv2ray 读代码的人会觉得别扭，别"顺手改回去"。
+ * 磁盘上存的是小写串而不是序号（映射在 core/config/StartupSettings.ets），所以改顺序不会
+ * 挪位旧值——但 LaunchMode 不一样，它的序号会经由 `??` 那一路影响判断，见下。
+ */
+export enum AutoConnectPolicy {
+    /** 不自动连任何连接。 */
+    None,
+    /** 连上次**成功**启动过的那一条。 */
+    Last,
+    /** 永远连固定的那一条。 */
+    Fixed,
+}
+
+/**
+ * 本次启动用哪种运行模式。
+ *
+ * Qv2ray 没有这一维（它只有"连哪条"，没有 FullVpn / WgOnly 之分），所以
+ * `FollowLast` 与另两个值是本仓自己的设计，别把它们当成照抄 Qv2ray 的部分。
+ */
+export enum StartupModePreference {
+    /** 跟着上一次成功启动的模式走；没有上次时退回 WgOnly（见 resolveLaunchMode）。 */
+    FollowLast,
+    /** 固定 WgOnly。 */
+    WgOnly,
+    /** 固定 FullVpn。 */
+    Full,
+}
+
+/**
+ * 决定这一次用哪种运行模式。
+ *
+ * FollowLast 且**没有上次**（首次启动、用户清了数据、或"上次"那条已经不存在）时退回
+ * WgOnly：这与 pages/Home.ets 里 `@Local private isFullVpn: boolean = false` 的默认值
+ * （false 即 WgOnly）是同一个默认。同一个默认值写两处，不一致的表现是"没记住的时候
+ * 自动启动的模式与手动点一次启动不一样"，而这只能在真机上发现。
+ *
+ * 注意 FollowLast 那一路是 `??` 而不是 `||`：LaunchMode.FullVpn 是 0，用 `||` 会把 FullVpn
+ * 当成"没有值"而悄悄变成 WgOnly（LaunchPlan.test.ets 里有一条专门钉这个写法）。
+ */
+export function resolveLaunchMode(preference: StartupModePreference,
+    lastMode: LaunchMode | undefined): LaunchMode {
+    if (preference === StartupModePreference.WgOnly) {
+        return LaunchMode.WgOnly;
+    }
+    if (preference === StartupModePreference.Full) {
+        return LaunchMode.FullVpn;
+    }
+    return lastMode ?? LaunchMode.WgOnly;
+}
+
+/**
+ * 决定这一次自动连哪条连接。
+ *
+ * 返回**空串一律表示"这次不自动连"**：调用方自己决定是提示还是什么都不做，这里不抛、
+ * 不返回可选类型也不弹文案（与 rejectLink / LaunchFailure 同一个做法：这一层只给事实）。
+ * 所以"Fixed 但固定那条的 id 是空的"（用户还没在设置里选定）与"Last 但没有上次"
+ * 都落到同一个空串上——它们对调用方是同一件事。
+ */
+export function resolveAutoConnectId(policy: AutoConnectPolicy,
+    fixedConnectionId: string, lastConnectionId: string): string {
+    if (policy === AutoConnectPolicy.Fixed) {
+        return fixedConnectionId;
+    }
+    if (policy === AutoConnectPolicy.Last) {
+        return lastConnectionId;
+    }
+    return '';
 }
 
 /**

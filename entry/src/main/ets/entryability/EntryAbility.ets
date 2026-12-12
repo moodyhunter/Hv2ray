@@ -25,6 +25,15 @@ export default class EntryAbility extends UIAbility {
         // 已知缺口：应用冷启动而 VPN 已在跑（上一会话遗留的 :vpn）时没有新的启动事件，
         // 这一次冷启动不会挂上绑定，要等下一次 start/stop——等方案 A 的期望状态补上。
         VpnHostBinding.setHostContext(this.context);
+        // **这一行之前不许出现任何 await。** ConfigManager.whenLoaded()
+        // （实现在 core/config/ConfigManager.ets，紧挨着 loadConfigurations 的下面）靠的是
+        // loadConfigurations() 在**同步前缀**里就把那次 load 的 promise 记下来；上面那三件
+        // （setColorMode / Logger.Info / VpnHostBinding.setHostContext）都是同步的，所以那个
+        // 前提现在成立。中间插一个 await，首页就会在"有一次 load 正在跑"这件事还没被记下时
+        // 调 whenLoaded()，它看见"没在跑"立刻返回——于是**自动连接从此永不生效**：读到的是
+        // 构造出来的默认值、resolveAutoConnectId 回空串、这一整个进程不再连任何东西。
+        // 而这条退化路径是**全静默的**：不抛、不报错、日志里也没有一行不一样，
+        // 只有"我设了自动连接但它从来不连"这种用户才能察觉的症状。
         await ConfigManager.loadConfigurations();
         await ConfigManager.saveConfigurations();
         await this.prepareGeoAssets();

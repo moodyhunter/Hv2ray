@@ -22,6 +22,8 @@ import {
     SUBSCRIPTION_GROUP_ID
 } from "./ConfigRecords";
 import { Connection } from "./Connection";
+import { StartupSettings } from "./StartupSettings";
+import { LaunchMode } from "../vpnlaunch/LaunchModel";
 import { WireGuardSettings } from "./WgSettings";
 
 const TAG = 'config/ConfigManager';
@@ -77,6 +79,13 @@ export class ConfigManagerImpl {
      * 只改名字、归属、订阅槽的改动不动正文，因此也不动这份缓存。
      */
     private familyByConnection: Map<string, string> = new Map();
+    /**
+     * 正在跑的那一次 loadConfigurations()，没在跑就是 undefined。只给 whenLoaded() 用。
+     * 它在 loadConfigurations() 的**同步前缀**里被赋值（见那个方法），所以只要
+     * EntryAbility.onCreate 已经调用过 loadConfigurations，这里就一定看得见它——
+     * 那条"同步前缀"是 whenLoaded 能成立的全部理由，别把赋值挪到某个 await 之后。
+     */
+    private loadPromise: Promise<void> | undefined = undefined;
 
     constructor() {
         try {
@@ -93,6 +102,10 @@ export class ConfigManagerImpl {
 
     public get wireGuard(): WireGuardSettings {
         return this.model.wireGuard;
+    }
+
+    public get startup(): StartupSettings {
+        return this.model.startup;
     }
 
     public getConnection(connId: string): Connection | undefined {
@@ -147,7 +160,45 @@ export class ConfigManagerImpl {
         this.configPathBase = dir;
     }
 
+    /**
+     * 把赋值放在这里而不是散在调用点：`loadConfigurations()` 是 async，调用它的那一刻
+     * **同步**跑到第一个 await 为止，所以只要 EntryAbility.onCreate 执行过这一行，
+     * this.loadPromise 就已经设好了——whenLoaded() 正是靠这一点才能在"窗口还没建起来"
+     * 的时候认出"有一次 load 正在跑"。挪到任何 await 之后都会把这个保证弄丢。
+     */
     public async loadConfigurations(): Promise<void> {
+        const running = this.readConfigFromDisk();
+        this.loadPromise = running;
+        try {
+            await running;
+        } finally {
+            if (this.loadPromise === running) {
+                this.loadPromise = undefined;
+            }
+        }
+    }
+
+    /**
+     * 等 EntryAbility 里那一次 loadConfigurations 跑完。**没在跑就立刻返回**（不阻塞、不轮询）。
+     *
+     * 存在的理由是 F2 那条竞态：`loadConfigurations()` 在 `EntryAbility.onCreate` 里被 await，
+     * 而框架**不保证**等它跑完才走 `onWindowStageCreate → loadContent → 首页 aboutToAppear`
+     * ——onCreate 是 async 的，它后面那几个 await 与窗口 Stage 的创建是两条独立的异步链。
+     * 首页的自动连接要在读盘结果上做决定（连哪一条、用什么模式），读到构造出来的默认值
+     * 就等于"这个进程再也不会自动连"，读到空的索引就等于"对一条其实存在的连接说它没了"。
+     * 所以调用方必须**显式等**，而不是赌 aboutToAppear 的时序。
+     *
+     * 这里不排队、不重试、也不代表"磁盘上的东西是对的"：它只回答"这一次 load 结束没有"。
+     */
+    public async whenLoaded(): Promise<void> {
+        const running = this.loadPromise;
+        if (running === undefined) {
+            return;
+        }
+        await running;
+    }
+
+    private async readConfigFromDisk(): Promise<void> {
         this.safeMkdir(this.configPathBase);
         this.safeMkdir(this.connectionsDir);
 
@@ -447,15 +498,23 @@ export class ConfigManagerImpl {
      * 把内存里的两份索引落盘（connections.json 在前、groups.json 在后，顺序由 model 的
      * renderIndexRecords 定义）。EntryAbility.onCreate 里 loadConfigurations 之后紧接着的就是这一步，
      * 所以它同时**就是老格式 → 新格式的执行点**：冷启动把 groups.json 里那段 legacy 索引原样搬到
-     * connections.json，从此 groups.json 只剩 groups。没有独立的迁移器——读侧的回退通道本身就是迁移通道。
+     * connections.json，从此 groups.json 只剩 groups；settings.json 的老形状（顶层直接是
+     * WireGuard 那几个字段）也在这里改成 `{ wireguard: {...}, startup: {...} }`。
+     * 两件事都没有独立的迁移器——读侧的回退通道本身就是迁移通道。
      *
-     * 两条守卫，语义都来自 model 的 IIngestFlags（那是"这一轮读到了什么"的唯一现场）：
-     * - **无迁移不回写**：老格式没合并过、兜底组也早就在，磁盘上的两份索引与内存同形——重写一遍
-     *   只会白白打开一次 TRUNC 截断窗口（写失败 / 进程被杀都会在这一窗口里留下坏文件），
-     *   所以直接返回 true。截断窗口从"每次启动"缩到"迁移那一次"。
+     * 三条守卫，语义都来自 model 的 IIngestFlags（那是"这一轮读到了什么"的唯一现场）：
+     * - **无迁移不回写**：三份文件都与内存同形（两份索引没合并过、兜底组早就在、
+     *   settings.json 已经是新形状）时重写一遍只会白白打开一次 TRUNC 截断窗口
+     *   （写失败 / 进程被杀都会在这一窗口里留下坏文件），所以直接返回 true。
+     *   截断窗口从"每次启动"缩到"真要迁移的那一次"。
      * - **不拿空盖好数据**：任一份索引"有正文但读不出"、而内存里除了兜底组什么都没有——这正是
      *   "整份被 parseRecordText 吞成空"的现场，此时回写等于用空配置盖掉磁盘上那份（可能只是
      *   坏了一小段、人工还能救的）文件。跳过并 Error 落日志，把决定权留给人。
+     *   **这一条也挡住 settings.json 的迁移**：那份文件这时候多半也读不出（同一个坏现场），
+     *   而内存里的 startup 是内置默认值——与上面同一条理由，宁可下次启动再说一次。
+     * - **只改形状也要回写**：settingsShapeOutdated 单独成立时（两份索引都不用动、
+     *   只有 settings.json 是老形状）照样写，而且**只写那一份**——把与这次无关的两份索引
+     *   也拖进来，就等于为一次改形状白开两次截断窗口。
      * 布尔的契约不变：跳过也算"落盘成功"（没有失败发生）。reloadConfigurations（还原备份后）
      * 与各 plan* 路径不走这里，守卫影响不到它们。
      */
@@ -466,11 +525,27 @@ export class ConfigManagerImpl {
                 + 'keeping the files on disk instead of overwriting them with an empty configuration');
             return true;
         }
-        if (!flags.migrationNeeded && !flags.defaultsSeeded) {
+        if (!flags.migrationNeeded && !flags.defaultsSeeded && !flags.settingsShapeOutdated) {
             Logger.Info(TAG, 'nothing to migrate at startup, skipping the index rewrite');
             return true;
         }
-        return await this.applyChanges({ writes: this.model.renderIndexRecords(), deletes: [] });
+        const writes: IBackupFileEntry[] = [];
+        if (flags.settingsShapeOutdated) {
+            // settings.json **谁也不引用它**，所以放最前——与备份侧 renderBackupConfigFiles
+            // 的写序同一条规矩（"引用方永远最后写"在这里退化成"没人引用就先写"）。
+            // 内容是内存里那两份：wireguard 段是刚从老形状读出来的那七个字段（所以迁移不改语义），
+            // startup 段是内置默认值（老文件里没有这一段，这就是"没有"该有的样子）。
+            writes.push(this.model.renderSettingsRecord(this.model.wireGuard, this.model.startup));
+        }
+        // 两份索引只在真要动它们时才加进来："只有 settings.json 是老形状"是常态里最常见的一格
+        // （索引早就迁完了），把无关的两份也拖进来就是为一次改形状白开两次截断窗口。
+        // 顺序仍然由 renderIndexRecords 定（connections.json → groups.json）。
+        if (flags.migrationNeeded || flags.defaultsSeeded) {
+            for (const write of this.model.renderIndexRecords()) {
+                writes.push(write);
+            }
+        }
+        return await this.applyChanges({ writes: writes, deletes: [] });
     }
 
     /** 内存里除了兜底组（default / subscription）没有任何别的组。索引读不出时的"空现场"判定用。 */
@@ -483,15 +558,77 @@ export class ConfigManagerImpl {
         return true;
     }
 
+    /**
+     * 存 WireGuard 那一段。写的是**整份记录**（另一段带上内存里的当前值）：settings.json 是一整份
+     * TRUNC 重写，只渲染 wireguard 那一段就会把 startup 抹成默认值。
+     * 时序不变：落盘成功才推进内存，失败留旧值只记日志（返回值一律表示"落盘是否成功"）。
+     * 与 saveStartupSettings 一样**不 notifyChanged**：这两段没有派生视图，界面自己就是那份数据的主人。
+     */
     public async saveWireGuardSettings(settings: WireGuardSettings): Promise<boolean> {
         Logger.Info(TAG, `saveWireGuardSettings in`)
-        const written = await this.applyChanges({ writes: [this.model.renderSettingsRecord(settings)], deletes: [] });
+        const written = await this.applyChanges({
+            writes: [this.model.renderSettingsRecord(settings, this.model.startup)], deletes: []
+        });
         if (!written) {
             Logger.Error(TAG, `failed to persist ${SETTINGS_FILE}, keeping previous settings`);
             return false;
         }
         this.model.setWireGuard(settings);
         return true;
+    }
+
+    /** 存启动行为那一段。与 saveWireGuardSettings 同一时序：先落盘、成功才推进内存、失败只回 false。 */
+    public async saveStartupSettings(startup: StartupSettings): Promise<boolean> {
+        const written = await this.applyChanges({
+            writes: [this.model.renderSettingsRecord(this.model.wireGuard, startup)], deletes: []
+        });
+        if (!written) {
+            Logger.Error(TAG, `failed to persist ${SETTINGS_FILE}, keeping previous startup settings`);
+            return false;
+        }
+        this.model.setStartup(startup);
+        return true;
+    }
+
+    /**
+     * 记下"上一次成功启动的是哪一条、用什么模式"。由 `VpnLauncher.start()` 在**启动成功之后**调用，
+     * 语义照 Qv2ray 的 `lastConnectedId`：启动失败不推进，所以"上次"必须是事实而不是意图
+     * （"跟着上次"那条策略靠它决定下一次自动连什么，猜一个就把失败也记成了成功）。
+     *
+     * 两条刻意的行为：
+     * - **值没变就不写盘**：每次重启 VPN 都调一次，而 settings.json 是一整份 TRUNC 重写，
+     *   每次都是一个截断窗口（进程在窗口里被杀就留下一份坏文件）。同一条连接反复重启是常态，
+     *   为它开 N 次窗口不值当。
+     * - **失败只落日志**，内存里留旧值：与其余写入路径一致（AGENTS.md §8 那条"写失败只记日志、不上报"）。
+     *   写成功才推进内存，而且**改的是同一个实例的字段**、不换实例——界面可能正持有
+     *   ConfigManager.startup 这个对象，换掉它等于让界面拿着一份旧值。
+     *
+     * 落盘走 applyChanges 而**不是**直接 writeTextFile（F3）：这一度是 settings.json 的第三个
+     * 写入者，绕开了那个唯一入口。今天两者行为等价，但下次有人给 applyChanges 加东西
+     * （建目录、加守卫、调顺序、换 .tmp 策略）就会静默漏掉这一条——而它的失败路径只有一行日志，
+     * 漏掉之后没有任何症状。
+     */
+    public async rememberLastLaunch(connId: string, mode: LaunchMode): Promise<void> {
+        const live = this.model.startup;
+        if (live.lastConnectionId === connId && live.lastMode === mode) {
+            return;
+        }
+        // 先渲染"要写的那一份"：内存里的值只在写成功之后才动，所以这里必须先有一份副本。
+        const next = new StartupSettings();
+        next.autoConnect = live.autoConnect;
+        next.fixedConnectionId = live.fixedConnectionId;
+        next.mode = live.mode;
+        next.lastConnectionId = connId;
+        next.lastMode = mode;
+
+        const record = this.model.renderSettingsRecord(this.model.wireGuard, next);
+        if (!await this.applyChanges({ writes: [record], deletes: [] })) {
+            Logger.Error(TAG, `failed to persist ${SETTINGS_FILE} after a launch, keeping the previous last-launch value`);
+            return;
+        }
+        // 另外三个字段是从 live 复制过来的，没变；只推进这两个。
+        live.lastConnectionId = connId;
+        live.lastMode = mode;
     }
 }
 

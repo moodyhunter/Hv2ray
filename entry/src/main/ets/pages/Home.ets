@@ -18,6 +18,13 @@ import {
     HomeGroupRow
 } from './components/HomeCommon';
 import { VpnLauncher } from '../core/vpnlaunch/VpnLauncher';
+import {
+    LaunchFailure,
+    LaunchMode,
+    resolveAutoConnectId,
+    resolveLaunchMode
+} from '../core/vpnlaunch/LaunchModel';
+import { StartupSettings } from '../core/config/StartupSettings';
 import { Connection } from '../core/config/Connection';
 import Logger from '../utils/Logging';
 import { SymbolGlyphModifier } from '@kit.ArkUI';
@@ -52,6 +59,22 @@ interface HomeDetailParam {
 interface HomeGroupsParam {
     createNew: boolean;
 }
+
+/**
+ * "按设置自动连一次"每进程只跑一次。用模块级变量而不是组件字段：Home 的实例会在切换
+ * Tab、页面重建时反复出现，挂在实例上的话每建一次就自动连一次。进程被杀重来才算
+ * "下一次启动"——这正好是用户说"打开应用就应该连上"的那个时刻。
+ *
+ * **两个旗而不是一**个，因为两个要求分开的时候正好打架（F2）：
+ * - `autoConnectRunning` 必须在第一个 await **之前**立起来，否则两个 aboutToAppear
+ *   会在各自的 await 上都通过检查、连着起两遍内核。
+ * - `autoConnectDone`（"这一进程的机会已经用掉了"）必须在**读完配置之后**才立，
+ *   否则一旦 configManager 那一次 load 还没跑完，这里读到的是构造出来的默认值 →
+ *   resolveAutoConnectId 回空串 → 这个进程再也不会自动连，而用户设的是"连上次那条"。
+ * 一个旗同时担两个职责就只能二选一，所以拆成两个。
+ */
+let autoConnectRunning = false;
+let autoConnectDone = false;
 
 /**
  * 左列（分组 + 连接）与导航壳。其余几块在 pages/components/ 下：
@@ -89,6 +112,22 @@ export struct Home {
     };
 
     async aboutToAppear() {
+        // **两个消费者共用这一处等待**：下面两件事都要求"配置已经读进来"——
+        // ① refreshFamilies()/refreshGroupRows()（左列表与族属标记），
+        // ② autoConnectOnStartup()（连哪一条、用什么模式）。
+        // ConfigManager.loadConfigurations() 是在 EntryAbility.onCreate 里 await 的，而框架
+        // **不保证**等它跑完才走 onWindowStageCreate → loadContent → 这里的 aboutToAppear
+        // （onCreate 是 async 的，它里面那几个 await 与窗口 Stage 的创建是两条独立的异步链）。
+        // 输了这场竞态的表现分两种，都只能真机发现、静态检查一律看不出来：
+        // - 自动连接读到构造出来的默认值 → resolveAutoConnectId 回空串 → 这个进程再也不会自动连；
+        // - refreshFamilies() 对着空的索引跑 → **列表空白，而右侧详情页可能已经自动连上了**，
+        //   并且要切一次 Tab 才恢复（loadConfigurations 不 notifyChanged，ConfigModel 构造
+        //   也不补种兜底组，所以没有任何东西会把它补画出来）。
+        // 所以等待放在这里、放在两个消费者之前，而不是各自等各自的：一处覆盖两处，
+        // 也就不会有"加固了一个、忘了另一个"。autoConnectOnStartup 里那句留着——
+        // whenLoaded() 是幂等的（没在跑就立刻返回），而那个方法也可能被别处调用。
+        await ConfigManager.whenLoaded();
+
         CommonEventUtils.subscribeKernelEvent(async (kernelEvent: KernelEvent) => {
             if (kernelEvent.type === KernelEventType.Crashed) {
                 await VpnLauncher.stop();
@@ -117,8 +156,145 @@ export struct Home {
         // 所以"先建单行、到了再整片重建"就是启动时那次跳变。
         // 代价和原来的同名提示不一样了：那时是"组里没重名就一次 I/O 都不花"，现在冷启动要对
         // 每条连接各读一次正文（只有 core 那份缓存是冷的时候；填上之后就只是查表）。
+        // **"配置读完了"这一条由 aboutToAppear 开头那一句 whenLoaded() 保证，这里不再等一次**：
+        // 这一处原先和自动连接一样暴露在那场竞态里，而两处各等各的迟早会变成"只加固了一个"。
         await this.refreshFamilies();
         this.refreshGroupRows();
+        // 自动连接放在这里而不是 EntryAbility.onCreate：它要弹窗（那条连接已经不在了），
+        // 而 onCreate 里没有任何 UIContext 可用；也要等列表建好，否则右侧详情页盖上去时
+        // 左列表还没画出来。不 await：aboutToAppear 不该被起内核那一段拖住。
+        void this.autoConnectOnStartup();
+    }
+
+    /**
+     * 按"启动行为"那一段的设置自动连一次（设置页 pages/Settings.ets 的 startup 段）。
+     * 决策全在 core/vpnlaunch/LaunchModel.ets 的两个 resolve* 里，这里只做四件界面才能做的事：
+     * 把模式同步到那个开关、选中那条连接、弹窗、以及调用 VpnLauncher。
+     *
+     * **这一段不抛**（整个包在 try 里）：调用点是 aboutToAppear 末尾的一个 void，
+     * 那里没有任何地方接异常，一条连接起不来不该把首页的创建流程一起带走。
+     */
+    private async autoConnectOnStartup(): Promise<void> {
+        if (autoConnectRunning || autoConnectDone) {
+            return;
+        }
+        // 先立"正在跑"的旗再干活（见上面那两个旗的注释）：这一段里有 await，
+        // 而 aboutToAppear 可能被调用不止一次（切 Tab 就会重建）。
+        autoConnectRunning = true;
+        try {
+            // **再确认一次配置真的读进来了**（与 aboutToAppear 开头那一句同一件事，见那里的注释：
+            // 两个消费者共用那一处等待）。这一句留着是因为 whenLoaded() 幂等——没在跑就立刻返回，
+            // 所以它对"调用点已经等过"是零成本的；而它保证的这件事在本方法里**必须**成立：
+            // ConfigManager.startup 还是构造出来的默认值 → resolveAutoConnectId 回空串 →
+            // 这一整个进程再也不会自动连；或者连接索引那张 Map 还是空的 →
+            // 对一条**其实存在**的连接弹出"已不存在"。
+            // 不能靠"调进来的时候总在读完之后"这个时序假设。
+            await ConfigManager.whenLoaded();
+
+            const startup: StartupSettings = ConfigManager.startup;
+            const mode = resolveLaunchMode(startup.mode, startup.lastMode);
+            // **无条件**同步：详情页那个 Full VPN / WG Only 按钮的标签就取自这一个值
+            // （pages/components/HomeDetail.ets 的 isFullVpnValue），它必须与真正会用的模式一致，
+            // 否则自动连的是 WgOnly、按钮上写着 Full，用户下一次手动"启动"就会换一套路由。
+            this.isFullVpn = mode === LaunchMode.FullVpn;
+
+            const connId = resolveAutoConnectId(startup.autoConnect, startup.fixedConnectionId,
+                startup.lastConnectionId);
+            if (connId.length === 0) {
+                // "不使用"与"记忆上次但还没有上次"都落到空串上（见 resolveAutoConnectId），
+                // 两者都不是错误，所以只落日志。
+                Logger.Info(TAG, 'auto connect is off or there is nothing to follow, skipping it');
+                return;
+            }
+
+            if (GlobalKernelStatus.status === KernelEventType.Started) {
+                // 已经在跑了就别把它停一次再起一遍（VpnLauncher.start 会先断开旧会话）。
+                // **这条判定只挡得住同一个进程内的重复**：上一个进程留下的 :vpn 扩展进程在这里
+                // 看不见——状态是进程内的 CommonEventUtils 事件攒出来的（AGENTS.md §7.6 那条已知缺口）。
+                Logger.Info(TAG, `the kernel is already running, keeping connection ${connId} as it is`);
+                return;
+            }
+
+            if (ConfigManager.getConnection(connId) === undefined) {
+                // 固定的那条被删了、或"上次"那条已经不在了：用户设过的东西没了，得说一声，
+                // 不能安静地什么都不连。
+                //
+                // **这里刻意不把那个 id 从 settings.json 里清掉**（F6 的取舍）：
+                // "索引里没有"不能当"这条连接没了"的证据——索引本身可能正读不出来
+                // （AGENTS.md §0.4：读侧的回退通道同时也是"看起来空了"的来源），拿它去改磁盘
+                // 就等于让一次读盘失败永久删掉用户的一个选择。而系统级还原的 Reset 分支
+                // （core/backup/BackupStore.ets）删的是 groups.json / connections.json / backup.json、
+                // **留着 settings.json**，所以"推倒重来"之后这里会再弹一次同样的提示——
+                // 那是对的：弹窗每进程只弹一次（autoConnectRunning 挡着），不是每帧一次，
+                // 而"你设的那条连接没了"本来就是需要用户自己决定改成什么的事。
+                Logger.Warn(TAG, `the auto-connected ${connId} is not in the configuration index`);
+                await this.showStartupNotice($r('app.string.err_startup_connection_missing'));
+                return;
+            }
+
+            // 先选中再启动：界面上显示的就是正在跑的这条，详情页的启停按钮也作用在它身上。
+            this.selectedConnection = connId;
+            if (this.navMode === NavigationMode.Split && this.pathStack.size() === 0) {
+                // 双栏下内容区是空的，补上详情页（与 onNavigationModeChanged 同一条判定）。
+                this.showDetail(connId);
+            }
+
+            const outcome = await VpnLauncher.start(connId, mode, false);
+            if (outcome.failure === undefined) {
+                // 成功不需要额外提示：内核状态本身会翻成"已启动"。
+                // 注意这句话的含义是"请求发出去了"，内核起了又崩走的是 Crashed 那一路。
+                Logger.Info(TAG, `auto connected ${connId} in mode ${mode}`);
+                return;
+            }
+            Logger.Error(TAG, `auto connect of ${connId} failed: ${outcome.failure}`);
+            await this.showStartupNotice(this.startupFailureMessage(outcome.failure));
+        } catch (error) {
+            Logger.Error(TAG, `auto connect failed: ${JSON.stringify(error)}`);
+        } finally {
+            // 走到这里就是"这一次已经判过了"——判成不连、判成连了、或者中途抛了都算，
+            // 与"还在跑"分开记（见上面两个旗的注释）。
+            autoConnectRunning = false;
+            autoConnectDone = true;
+        }
+    }
+
+    /**
+     * 自动连接失败 → 文案。**逐成员判定，与 HomeDetail.startFailureMessage 同一形状**，
+     * 理由写在那边：三元把"其余"折成一种，新加成员就会静默走错分支。
+     *
+     * 与详情页的唯一差别是 NoConnectionSelected 那一支：这里 connId 非空又确实在索引里，
+     * 走到它就是契约之外的状态，用 err_startup_connection_missing 而不是
+     * err_no_connection_selected——用户明明已经选中了这条，弹"请先选择一个连接"
+     * 只会让人去找那个下拉框，而真实情况是这条连接连不起来。
+     */
+    private startupFailureMessage(failure: LaunchFailure): ResourceStr {
+        switch (failure) {
+            case LaunchFailure.ConfigUnreadable:
+                return $r('app.string.err_config_unreadable');
+            case LaunchFailure.ExtensionStartFailed:
+                return $r('app.string.err_kernel_start_failed');
+            case LaunchFailure.NoConnectionSelected:
+            default:
+                return $r('app.string.err_startup_connection_missing');
+        }
+    }
+
+    /**
+     * 自动连接的提示弹窗。刻意不直接用 showFormError：那几处都是用户点出来的，UIContext
+     * 必然就绪；这一段跑在 aboutToAppear 里，组件此刻可能还没有宿主上下文，
+     * getUIContext() 取不到就该只落日志——一次没弹出来的提示不该把整个首页带崩。
+     */
+    private async showStartupNotice(message: ResourceStr): Promise<void> {
+        try {
+            await this.getUIContext()
+                .getPromptAction()
+                .showDialog({ message: message })
+                .catch(() => {
+                    Logger.Error(TAG, `show dialog failed!`);
+                });
+        } catch (error) {
+            Logger.Error(TAG, `failed to notify about the auto connect: ${JSON.stringify(error)}`);
+        }
     }
 
     /**

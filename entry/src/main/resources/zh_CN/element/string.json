@@ -129,6 +129,54 @@
       "value": "导入提示"
     },
     {
+      "name": "startup_section_title",
+      "value": "启动行为"
+    },
+    {
+      "name": "startup_note",
+      "value": "这些设置在应用启动、首页加载完成后生效。"
+    },
+    {
+      "name": "startup_auto_connect",
+      "value": "自动连接"
+    },
+    {
+      "name": "startup_auto_connect_none",
+      "value": "不使用"
+    },
+    {
+      "name": "startup_auto_connect_last",
+      "value": "记忆上次的连接"
+    },
+    {
+      "name": "startup_auto_connect_fixed",
+      "value": "固定连接"
+    },
+    {
+      "name": "startup_fixed_connection",
+      "value": "要自动连接的配置"
+    },
+    {
+      "name": "startup_fixed_connection_missing",
+      "value": "已不存在"
+    },
+    {
+      "name": "startup_mode",
+      "value": "启动模式"
+    },
+    {
+      "name": "startup_mode_follow_last",
+      "value": "跟随上次"
+    },
+    {
+      "name": "startup_mode_wg_only",
+      "value": "仅 WG"
+    },
+    {
+      "name": "startup_mode_full",
+      "value": "全局代理"
+    },
+    {
       "name": "wg_note",
       "value": "为每次 VPN 会话生成的 “wg-outbound” 提供参数，下次启动时生效。"
     },
@@ -355,6 +403,10 @@
     {
       "name": "err_kernel_start_failed",
       "value": "内核启动失败，且没有返回具体原因"
+    },
+    {
+      "name": "err_startup_connection_missing",
+      "value": "自动连接的配置已不存在，请重新选择"
     },
     {
       "name": "backup_section_title",

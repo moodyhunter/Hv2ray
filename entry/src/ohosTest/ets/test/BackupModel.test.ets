@@ -36,9 +36,25 @@ import {
     suggestBackupFileName
 } from '../../../main/ets/core/backup/BackupModel';
 
+/**
+ * settings.json 的正文，用**新形状**：`{ wireguard: {...}, startup: {...} }` 两段。
+ * 备份层把 settings.json 当不透明 object 原样搬运（IBackupSnapshot.settings 的注释就是这件事），
+ * 所以这里刻意写成嵌套的：备份侧任何"按顶层字段名取值"的写法都会在往返之后露出来。
+ *
+ * **用例钉住的是新形状这一份**（envelope 往返 + renderBackupConfigFiles 都只跑它）。
+ * 老形状（顶层直接是 wireguard 那几个字段）据理也原样进出——备份侧对它不做任何判定，
+ * 而"settings.json 的形状"这件事的判定全在配置层（ConfigModel 的 SettingsRecordRoot）。
+ * 但那一句是**读代码得出的结论、没有用例钉着**，别把它当成已验证的事实；要钉就得再备一份夹具。
+ */
 function sampleSettings(): object {
+    const wireGuard: object = new Object();
+    wireGuard['mtu'] = 1420;
+    const startup: object = new Object();
+    startup['autoConnect'] = 'none';
+    startup['mode'] = 'followLast';
     const settings: object = new Object();
-    settings['mtu'] = 1420;
+    settings['wireguard'] = wireGuard;
+    settings['startup'] = startup;
     return settings;
 }
 
@@ -157,8 +173,14 @@ export default function backupModelTest() {
             expect((tags[0] as Record<string, string>)['value']).assertEqual('4');
             expect((tags[1] as Record<string, string>)['type']).assertEqual('Manual');
             expect((tags[1] as Record<string, string>)['value']).assertEqual('vip');
-            const settings = envelope.snapshot.settings as Record<string, number>;
-            expect(settings['mtu']).assertEqual(1420);
+            // settings.json 的新形状（wireguard + startup 两段）原样进出备份：备份层把它当不透明
+            // object 搬运，所以嵌套结构一个字节都不该被拍平或丢掉。
+            const settings = envelope.snapshot.settings as Record<string, Object>;
+            const wireGuard = settings['wireguard'] as Record<string, number>;
+            expect(wireGuard['mtu']).assertEqual(1420);
+            const startup = settings['startup'] as Record<string, string>;
+            expect(startup['autoConnect']).assertEqual('none');
+            expect(startup['mode']).assertEqual('followLast');
             // 连接配置内联在 connections[] 里，解码后必须还在，
             // 否则还原时 renderBackupConfigFiles 会一份连接配置都不写。
             const config = envelope.snapshot.connections[0].config;
@@ -286,8 +308,14 @@ export default function backupModelTest() {
             expect(snapshot.groups.length).assertEqual(0);
             expect(snapshot.connections.length).assertEqual(0);
             expect(issues.length).assertEqual(0);
-            const settings = snapshot.settings as Record<string, number>;
-            expect(settings['mtu'] === undefined).assertTrue();
+            // settings.json 这一句钉的是"**没有就不编一个**"：groups.json 里没有 settings 那一段时
+            // 快照的 settings 必须是空的，还原才不至于凭空写出一份默认配置盖掉用户的真值。
+            // 它证明的**不是**"备份层与形状无关"——那件事由 envelope 往返那条用例钉
+            // （sampleSettings 的新形状原样进出）。这里只数键的个数，所以任何"顺手填几个默认值"
+            // 的改动都会让它红；写成 `settings['wireguard'] === undefined` 就永远为真
+            // （那条路径上 snapshot.settings 是 new Object()，取任何键都是 undefined）。
+            const settings = snapshot.settings as Record<string, Object>;
+            expect(Object.keys(settings).length).assertEqual(0);
         });
 
         it('drops_bad_members_inside_a_group', TestType.FUNCTION, (): void => {
@@ -400,6 +428,9 @@ export default function backupModelTest() {
             // settings.json 谁也不引用，排最前。中途被杀掉只会留下没人引用的正文，不会留下指向空文件的索引。
             expect(files.length).assertEqual(4);
             expect(files[0].path).assertEqual(SETTINGS_FILE);
+            // settings.json 也是原样搬运：新形状的两段照抄进去（配置层写出来的就是这个形状）。
+            expect(files[0].content.includes('"wireguard"')).assertTrue();
+            expect(files[0].content.includes('"startup"')).assertTrue();
             expect(files[1].path).assertEqual('connections/c1.json');
             expect(files[1].path).assertEqual(connectionConfigPath('c1'));
             expect(files[2].path).assertEqual(CONNECTIONS_INDEX_FILE);

@@ -12,6 +12,8 @@
  * 断言集中在最容易悄悄坏掉的东西上：磁盘格式（备份/还原按它读）、连接索引拆成 connections.json 之后
  * 的**双读单写**（老格式里的 legacy 索引读得到、新索引优先、坏一份不带崩另一份）、索引上 `tags` 那份
  * 字段（派生值怎么算、归一化与顺序、manual 不被自动改动、以及它和正文同批落盘——R1）、
+ * settings.json 拆成 `wireguard` + `startup` 两段之后的**双形状读**（老的扁平形状读得进来、
+ * 一段坏不带崩另一段、认不出的枚举退回默认）与"渲染两份实例"（存一段不许抹掉另一段）、
  * 导入时"身份优先、名字其次"的匹配（同名但 IPv4/IPv6、uuid 不同就是两条节点），以及"改一个连接不许把索引写 N 遍"。
  * id 用确定序列，否则新建连接的 id 没法断言。
  */
@@ -48,7 +50,9 @@ import {
     sameTagSet,
     tagsSignature
 } from '../../../main/ets/core/config/ConnectionTags';
+import { StartupSettings } from '../../../main/ets/core/config/StartupSettings';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
+import { AutoConnectPolicy, LaunchMode, StartupModePreference } from '../../../main/ets/core/vpnlaunch/LaunchModel';
 
 // ---------------------------------------------------------------- 测试输入
 
@@ -123,6 +127,24 @@ function writeWith(changes: IConfigChanges, path: string): string | undefined {
         }
     }
     return undefined;
+}
+
+/**
+ * settings.json 的正文夹具：只填两个顶层键之间那一段（`"wireguard": {...},\n  "startup": {...}`）。
+ * 空串就是"只有 wireguard 那一段"——老形状与"没有 startup 段"两种形状都靠它拼出来，别在用例里
+ * 手写一遍花括号，否则改一次磁盘形状要改十几处。
+ */
+function settingsText(sections: string): string {
+    return `{\n  ${sections}\n}`;
+}
+
+/** 两段设置的内置默认值："什么都不做"。新用户第一次打开这个开关时界面上说的必须是真的。 */
+function expectStartupDefaults(model: ConfigModel): void {
+    expect(model.startup.autoConnect).assertEqual(AutoConnectPolicy.None);
+    expect(model.startup.fixedConnectionId).assertEqual('');
+    expect(model.startup.mode).assertEqual(StartupModePreference.FollowLast);
+    expect(model.startup.lastConnectionId).assertEqual('');
+    expect(model.startup.lastMode).assertUndefined();
 }
 
 function memberIds(model: ConfigModel, groupId: string): string {
@@ -403,35 +425,150 @@ export default function configModelTest() {
             expect(model.renderIndexRecords()[1].path).assertEqual(GROUPS_FILE);
         });
 
-        it('keeps_builtin_wireguard_defaults_when_settings_are_unreadable', TestType.FUNCTION, (): void => {
+        it('keeps_builtin_defaults_when_settings_are_unreadable', TestType.FUNCTION, (): void => {
             const model = seededModel();
             model.ingestRecords(undefined, 'not json', undefined);
             expect(model.wireGuard.mtu).assertEqual(1420);
             expect(model.wireGuard.privateKey).assertEqual('');
+            // 整份读不出时**两段都**退回默认值：缺失与读不出都不是错误（AGENTS.md §0.4 那条）。
+            expectStartupDefaults(model);
 
-            // 渲染用的是传进去的那份，不是当前值：saveWireGuardSettings 只在写成功后才推进内存。
+            // 渲染用的是传进去的那两份，不是当前值：saveWireGuardSettings / saveStartupSettings
+            // 都只在写成功后才推进内存。
             const pending = new WireGuardSettings();
             pending.privateKey = 'pending';
             pending.mtu = 1280;
-            const rendered = model.renderSettingsRecord(pending);
+            const startup = new StartupSettings();
+            startup.autoConnect = AutoConnectPolicy.Fixed;
+            startup.fixedConnectionId = 'fixed-it';
+            const rendered = model.renderSettingsRecord(pending, startup);
             expect(rendered.path).assertEqual(SETTINGS_FILE);
             expect(rendered.content.includes('"privateKey": "pending"')).assertTrue();
+            expect(rendered.content.includes('"fixedConnectionId": "fixed-it"')).assertTrue();
+            // 一段还没存上，另一段照旧：两份互不影响（这正是 renderSettingsRecord 收两份的理由）。
             expect(model.wireGuard.privateKey).assertEqual('');
+            expect(model.startup.autoConnect).assertEqual(AutoConnectPolicy.None);
             model.setWireGuard(pending);
+            model.setStartup(startup);
             expect(model.wireGuard.mtu).assertEqual(1280);
+            expect(model.startup.fixedConnectionId).assertEqual('fixed-it');
         });
 
-        it('reads_settings_json_into_the_wireguard_values', TestType.FUNCTION, (): void => {
+        it('reads_the_new_two_section_settings_shape', TestType.FUNCTION, (): void => {
+            // 新形状：两段并列。逐字往返也要成立——否则还原会越写越变。
             const model = new ConfigModel(makeIdSequence());
-            model.ingestRecords(undefined, '{\n  "privateKey": "k",\n  "mtu": 1300,\n  "routes": ["100.64.0.0/10", ""]\n}',
-                undefined);
+            model.ingestRecords(undefined, settingsText(
+                '"wireguard": { "privateKey": "k", "mtu": 1300, "routes": ["100.64.0.0/10"] },\n'
+                + '  "startup": { "autoConnect": "fixed", "fixedConnectionId": "c-fixed", '
+                + '"mode": "wgOnly", "lastConnectionId": "c-last", "lastMode": "wgOnly" }'), undefined);
+
+            expect(model.wireGuard.privateKey).assertEqual('k');
+            expect(model.wireGuard.mtu).assertEqual(1300);
+            expect(JSON.stringify(model.wireGuard.routes)).assertEqual('["100.64.0.0/10"]');
+            expect(model.startup.autoConnect).assertEqual(AutoConnectPolicy.Fixed);
+            expect(model.startup.fixedConnectionId).assertEqual('c-fixed');
+            expect(model.startup.mode).assertEqual(StartupModePreference.WgOnly);
+            expect(model.startup.lastConnectionId).assertEqual('c-last');
+            expect(model.startup.lastMode).assertEqual(LaunchMode.WgOnly);
+
+            const rendered = model.renderSettingsRecord(model.wireGuard, model.startup);
+            expect(rendered.path).assertEqual(SETTINGS_FILE);
+            // 2 空格缩进与两个顶层键名是备份/还原按它读的东西。
+            expect(rendered.content.startsWith('{\n  "wireguard": {\n')).assertTrue();
+            expect(rendered.content.includes('\n  "startup": {\n')).assertTrue();
+            expect(rendered.content.includes('"lastMode": "wgOnly"')).assertTrue();
+            // 逐字往返。
+            const second = new ConfigModel(makeIdSequence());
+            second.ingestRecords(undefined, rendered.content, undefined);
+            expect(second.renderSettingsRecord(second.wireGuard, second.startup).content).assertEqual(rendered.content);
+        });
+
+        it('reads_the_old_flat_settings_shape_as_the_wireguard_section', TestType.FUNCTION, (): void => {
+            // 老形状：顶层直接是那 7 个字段、没有 wireguard 这个键，也没有 startup。真机上现存的都是它，
+            // 读侧的回退通道本身就是迁移通道（冷启动 load 紧接 save 会写成新形状）。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined,
+                '{\n  "privateKey": "k",\n  "mtu": 1300,\n  "routes": ["100.64.0.0/10", ""]\n}', undefined);
             expect(model.wireGuard.privateKey).assertEqual('k');
             expect(model.wireGuard.mtu).assertEqual(1300);
             // 空串被 doFill 丢掉，这是既有行为，钉住它别在重构里漂走。
             expect(JSON.stringify(model.wireGuard.routes)).assertEqual('["100.64.0.0/10"]');
-            const rendered = model.renderSettingsRecord(model.wireGuard);
+            // 没有 startup 那一段就是默认值，不是错误、也不抛。
+            expectStartupDefaults(model);
+            const rendered = model.renderSettingsRecord(model.wireGuard, model.startup);
             expect(rendered.path).assertEqual(SETTINGS_FILE);
-            expect(rendered.content.startsWith('{\n  "privateKey": "k",')).assertTrue();
+            // 写出去只写新形状：WireGuard 那一段进了 wireguard 子对象。
+            expect(rendered.content.startsWith('{\n  "wireguard": {\n    "privateKey": "k",')).assertTrue();
+            expect(rendered.content.includes('\n  "startup": {\n')).assertTrue();
+        });
+
+        it('renders_both_sections_so_saving_one_cannot_erase_the_other', TestType.FUNCTION, (): void => {
+            // 两份实例同时进一份正文，而且渲染的是**传进来的**那两份：saveWireGuardSettings 只带新的
+            // wireguard、saveStartupSettings 只带新的 startup，另一份都由调用方从内存里取当前值带上。
+            const model = seededModel();
+            const wireGuard = new WireGuardSettings();
+            wireGuard.peerEndpoint = 'wg.example:51820';
+            const startup = new StartupSettings();
+            startup.mode = StartupModePreference.Full;
+            startup.lastConnectionId = 'c-last';
+            startup.lastMode = LaunchMode.FullVpn;
+
+            const rendered = model.renderSettingsRecord(wireGuard, startup);
+            expect(rendered.content.includes('"peerEndpoint": "wg.example:51820"')).assertTrue();
+            expect(rendered.content.includes('"mode": "full"')).assertTrue();
+            expect(rendered.content.includes('"lastConnectionId": "c-last"')).assertTrue();
+            // 两段各自完整：没设的键照样写出来（文件始终自描述，读侧不必猜缺键算什么）。
+            expect(rendered.content.includes('"autoConnect": "none"')).assertTrue();
+            expect(rendered.content.includes('"fixedConnectionId": ""')).assertTrue();
+            expect(rendered.content.includes('"lastMode": "full"')).assertTrue();
+            expect(rendered.content.includes('"privateKey": ""')).assertTrue();
+        });
+
+        it('falls_back_to_defaults_for_an_unrecognizable_startup_value', TestType.FUNCTION, (): void => {
+            // settings.json 是人也能改的文件。枚举认不出（人手改的、将来删掉的成员）退回默认；
+            // lastMode 认不出就是 undefined——"说不出上次的模式"与"上次的模式是某个默认值"是两回事。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined, settingsText(
+                '"wireguard": { "privateKey": "kept" },\n'
+                + '  "startup": { "autoConnect": "whatever", "fixedConnectionId": 7, "mode": "WHATEVER", '
+                + '"lastConnectionId": null, "lastMode": "sometimes" }'), undefined);
+            // wireguard 那一段没坏，照常读进来：一段坏不带崩另一段。
+            expect(model.wireGuard.privateKey).assertEqual('kept');
+            expect(model.startup.autoConnect).assertEqual(AutoConnectPolicy.None);
+            expect(model.startup.fixedConnectionId).assertEqual('');
+            expect(model.startup.mode).assertEqual(StartupModePreference.FollowLast);
+            expect(model.startup.lastConnectionId).assertEqual('');
+            expect(model.startup.lastMode).assertUndefined();
+
+            // 整段缺失 / 不是对象 / 是 null：三种都是"默认值"，一个都不许抛。
+            for (const section of ['', ',\n  "startup": {}', ',\n  "startup": null',
+                ',\n  "startup": 7', ',\n  "startup": "followLast"']) {
+                const broken = new ConfigModel(makeIdSequence());
+                broken.ingestRecords(undefined,
+                    '{\n  "wireguard": { "privateKey": "kept" }' + section + '\n}', undefined);
+                expect(broken.wireGuard.privateKey).assertEqual('kept');
+                expectStartupDefaults(broken);
+            }
+
+            // lastMode 缺失与写成空串是同一个意思：没有上一次。
+            const absent = new ConfigModel(makeIdSequence());
+            absent.ingestRecords(undefined, settingsText('"wireguard": { "privateKey": "k" },\n'
+                + '  "startup": { "lastConnectionId": "c1" }'), undefined);
+            expect(absent.startup.lastConnectionId).assertEqual('c1');
+            expect(absent.startup.lastMode).assertUndefined();
+        });
+
+        it('keeps_the_wireguard_defaults_when_only_that_section_is_broken', TestType.FUNCTION, (): void => {
+            // 一段坏掉只丢那一段：routes 不是数组时 WireGuardSettings.doFill 会抛（既有语义，见下一条），
+            // 那个抛在这里被 SettingsRecordRoot 就地接住，startup 那一段照常读得进来。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(undefined, settingsText(
+                '"wireguard": { "privateKey": "k", "routes": 7 },\n'
+                + '  "startup": { "autoConnect": "last" }'), undefined);
+            expect(model.wireGuard.privateKey).assertEqual('');
+            expect(model.wireGuard.routes.length).assertEqual(0);
+            expect(model.wireGuard.mtu).assertEqual(1420);
+            expect(model.startup.autoConnect).assertEqual(AutoConnectPolicy.Last);
         });
 
         it('keeps_the_defaults_when_a_settings_value_has_the_wrong_type', TestType.FUNCTION, (): void => {
@@ -448,10 +585,11 @@ export default function configModelTest() {
             expect(model.wireGuard.keepaliveInterval).assertEqual(25);
         });
 
-        it('drops_the_whole_settings_file_when_a_list_is_not_a_list', TestType.FUNCTION, (): void => {
-            // routes 不是数组时，doFill 里那条 for..of 会抛；parseRecordText 把它当"这份正文读不出"，
-            // 于是整份都不生效而不是留下半份（privateKey 也没进来）。这个语义要钉住：
-            // 配置读盘只有"全有"和"全无"两种结果，没有中间态。
+        it('drops_the_whole_settings_section_when_a_list_is_not_a_list', TestType.FUNCTION, (): void => {
+            // routes 不是数组时，doFill 里那条 for..of 会抛。一段之内的语义仍然是"全有或全无"：
+            // 抛了就连先填进去的 privateKey 一起不要（SettingsRecordRoot 把赋值放在 Fill 之后），
+            // 不留"半份"的中间态。**变的只是它不再连累另一段**——那个抛现在被就地接住，
+            // 见上一条 keeps_the_wireguard_defaults_when_only_that_section_is_broken。
             const model = new ConfigModel(makeIdSequence());
             model.ingestRecords(undefined, '{ "privateKey": "k", "routes": 7 }', undefined);
             expect(model.wireGuard.privateKey).assertEqual('');
@@ -1146,9 +1284,20 @@ export default function configModelTest() {
         it('clear_drops_everything_so_a_reload_cannot_merge_twice', TestType.FUNCTION, (): void => {
             const model = seededModel();
             model.planAddConnection('default', 'node-a', rootOf('vmess', 'a.example', 443));
+            // 两份设置也一起复位：reloadConfigurations() 走的就是 clear()，漏一份就是
+            // "上一轮的启动设置粘到下一轮"，而磁盘上没有那一段时读侧无从纠正。
+            const wireGuard = new WireGuardSettings();
+            wireGuard.privateKey = 'clear-me';
+            const startup = new StartupSettings();
+            startup.autoConnect = AutoConnectPolicy.Last;
+            model.setWireGuard(wireGuard);
+            model.setStartup(startup);
+
             model.clear();
             expect(model.allConnections.size).assertEqual(0);
             expect(model.allGroups.size).assertEqual(0);
+            expect(model.wireGuard.privateKey).assertEqual('');
+            expectStartupDefaults(model);
             model.ingestRecords(undefined, undefined, undefined);
             expect(JSON.stringify(Array.from(model.allGroups.keys()))).assertEqual('["default","subscription"]');
         });

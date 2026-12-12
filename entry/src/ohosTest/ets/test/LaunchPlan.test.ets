@@ -33,6 +33,7 @@ import { TUN_INTERFACE_MTU } from '../../../main/ets/core/config/Generation';
 import { IWgParams, parseCidr } from '../../../main/ets/core/config/WgParams';
 import {
     assemble,
+    AutoConnectPolicy,
     ILaunchPayload,
     ILaunchPlan,
     LAUNCH_PAYLOAD_PARAM,
@@ -40,6 +41,9 @@ import {
     LaunchMode,
     parseLaunchPayload,
     rejectLaunch,
+    resolveAutoConnectId,
+    resolveLaunchMode,
+    StartupModePreference,
     TUN_FD_PLACEHOLDER,
     VPN_ABILITY_NAME,
 } from '../../../main/ets/core/vpnlaunch/LaunchModel';
@@ -501,6 +505,74 @@ export default function launchPlanTest() {
                 expect(read.directTag).assertEqual(DIRECT_OUTBOUND_TAG);
                 expect(read.proxyTag).assertEqual(PROXY_OUTBOUND_TAG);
             }
+        });
+    });
+
+    /**
+     * "自动连哪一条 / 用哪种模式"的决策。这一层是纯的，所以真值表能整张钉在这里；
+     * 落盘的那一半在 core/config/StartupSettings.ets（它把枚举映射成 settings.json 里的小写串），
+     * 那一段只是存取。这里的取值错了不会编译失败、也不会让 VPN 起不来——只会自动连错一条、
+     * 或者用错一种模式，所以只能靠用例。
+     */
+    describe('autoConnectPolicyTest', () => {
+        it('returns_nothing_to_connect_for_the_none_policy', TestType.FUNCTION, (): void => {
+            // 两条 id 都给了也不连：None 的语义是"用户没要自动连"，
+            // 而不是"两条都缺"。少这一条的话，把 None 与 Last 并成一个分支也照旧是绿的。
+            expect(resolveAutoConnectId(AutoConnectPolicy.None, 'fixed-id', 'last-id'))
+                .assertEqual('');
+            expect(resolveAutoConnectId(AutoConnectPolicy.None, '', ''))
+                .assertEqual('');
+        });
+
+        it('prefers_the_fixed_id_over_the_last_one', TestType.FUNCTION, (): void => {
+            // 固定那条与上次那条不同的时候才看得出来：两条一样的话，写反了也测不出。
+            expect(resolveAutoConnectId(AutoConnectPolicy.Fixed, 'fixed-id', 'last-id'))
+                .assertEqual('fixed-id');
+            expect(resolveAutoConnectId(AutoConnectPolicy.Last, 'fixed-id', 'last-id'))
+                .assertEqual('last-id');
+        });
+
+        it('treats_an_empty_id_as_not_auto_connecting_whatever_the_policy', TestType.FUNCTION, (): void => {
+            // Fixed 但用户还没选定固定那条、Last 但没有上次（首次启动/清过数据）：
+            // 两者对调用方是同一件事——空串表示"这次不自动连"，由界面决定提不提示。
+            // 这里同时钉住"不抛"：调用方是在冷启动路径上调它的。
+            expect(resolveAutoConnectId(AutoConnectPolicy.Fixed, '', 'last-id'))
+                .assertEqual('');
+            expect(resolveAutoConnectId(AutoConnectPolicy.Fixed, '', ''))
+                .assertEqual('');
+            expect(resolveAutoConnectId(AutoConnectPolicy.Last, 'fixed-id', ''))
+                .assertEqual('');
+            expect(resolveAutoConnectId(AutoConnectPolicy.Last, '', ''))
+                .assertEqual('');
+        });
+
+        it('falls_back_to_wg_only_when_following_last_and_nothing_was_remembered', TestType.FUNCTION, (): void => {
+            // WgOnly 这个默认值必须与 pages/Home.ets 的 `@Local isFullVpn = false` 一致；
+            // 两处不一致的表现是"没记住时自动启动的模式与手动点一次不一样"。
+            expect(resolveLaunchMode(StartupModePreference.FollowLast, undefined))
+                .assertEqual(LaunchMode.WgOnly);
+            // 显式选死的时候不看上次：两个方向都要钉，只钉一个的话反过来也测不出。
+            expect(resolveLaunchMode(StartupModePreference.WgOnly, LaunchMode.FullVpn))
+                .assertEqual(LaunchMode.WgOnly);
+            expect(resolveLaunchMode(StartupModePreference.Full, LaunchMode.WgOnly))
+                .assertEqual(LaunchMode.FullVpn);
+        });
+
+        it('follows_the_last_mode_and_keeps_full_vpn_full_vpn', TestType.FUNCTION, (): void => {
+            // FullVpn 的枚举值是 0：用 `||` 代替 `??` 的话它会被当成"没有值"，
+            // 于是"上次是全局 VPN"这条最常用的记忆会悄悄退成 WgOnly。这条就是钉那个写法的。
+            expect(resolveLaunchMode(StartupModePreference.FollowLast, LaunchMode.FullVpn))
+                .assertEqual(LaunchMode.FullVpn);
+            expect(resolveLaunchMode(StartupModePreference.FollowLast, LaunchMode.WgOnly))
+                .assertEqual(LaunchMode.WgOnly);
+        });
+
+        it('hands_the_resolved_mode_to_the_same_generator_the_button_uses', TestType.FUNCTION, (): void => {
+            // 决策与副作用的同源：resolveLaunchMode 出来的值直接进 assemble，
+            // 出站顺序就得跟"手动选 FullVpn"那一次一样（direct 排在最后）。
+            const mode = resolveLaunchMode(StartupModePreference.FollowLast, LaunchMode.FullVpn);
+            expect(outboundTags(assemble(connectionRoot(), emptyWg(), mode)))
+                .assertEqual(`${PROXY_OUTBOUND_TAG},${DIRECT_OUTBOUND_TAG}`);
         });
     });
 }

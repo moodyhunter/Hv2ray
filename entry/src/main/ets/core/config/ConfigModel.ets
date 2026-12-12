@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
- * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard 状态，组与连接的增删改、
+ * 配置的**决策与记录格式**层：内存里的分组 / 连接 / WireGuard / 启动行为状态，组与连接的增删改、
  * 批量导入与订阅字段的全部判断，以及 groups.json / connections.json / settings.json /
  * connections/<id>.json 的解析与渲染。
+ *
+ * settings.json 是 `{ wireguard: {...}, startup: {...} }` 两段；老形状（顶层直接是 WireGuard 字段）
+ * 只有读侧还认，写侧只写新形状——见 SettingsRecordRoot 的注释。
  *
  * 磁盘上的连接索引已经拆成独立的 connections.json；groups.json 里那一段 connections 只在**读**的时候
  * 还认（老配置 / 老备份的回退通道），渲染时不再写回去。两份索引的解析彼此独立，坏一份不带崩另一份，
@@ -43,6 +46,7 @@ import { IGroup, IGroupSubscription, IImportedConnection, IImportSummary,
 import { Connection } from './Connection';
 import { IConnectionTag, IDerivedTagSource, isDerivedTagType, manualTagsOf, mergeTags, normalizeTags,
     TAG_TYPE_ADDRESS_FAMILY, TAG_TYPE_PROTOCOL, TAG_VALUE_DOMAIN } from './ConnectionTags';
+import { StartupSettings } from './StartupSettings';
 import { WireGuardSettings } from './WgSettings';
 
 const TAG = 'config/ConfigModel';
@@ -122,6 +126,85 @@ class ConnectionsIndexRoot extends ISerializable {
 }
 
 /**
+ * settings.json 的顶层记录：两段互不相干的设置，`wireguard` 与 `startup`。
+ *
+ * **老形状（顶层直接是那 7 个 WireGuard 字段、没有 wireguard 这个键）读侧必须继续认**：
+ * 真机上现存的都是那一形状，而这个文件没有独立的迁移器——读侧的回退通道本身就是迁移通道
+ * （冷启动 load 紧接 save 就把老形状写成新形状，与 groups.json 里那段 legacy 索引同一手法，
+ * AGENTS.md §0.4）。写侧只写新形状。
+ *
+ * 两段**各自**解析、各自兜默认值：一段坏掉（人手改坏的字段、写一半被截断）不该把另一段一起
+ * 退回默认。这与 connections.json / groups.json "坏一份不带崩另一份"是同一条规矩，只是这次
+ * 两半在同一份文件里。注意 WireGuardSettings.doFill 在 routes 不是数组时**会抛**
+ * （那是既有语义，见 drops_the_whole_settings_file_when_a_list_is_not_a_list），所以那个抛
+ * 在这里被就地接住：一段读不出只丢那一段，不是整份文件。
+ * 而"整份读不出"（parseRecordText 返回 undefined）仍然是全丢——那一路走的是调用方保留默认值。
+ */
+class SettingsRecordRoot extends ISerializable {
+    wireGuard: WireGuardSettings;
+    startup: StartupSettings;
+    /**
+     * 这一份是**老形状**：顶层没有 `wireguard` 这个键（那七个字段直接摆在顶层）。
+     * 只由 doFill 写，只给 ConfigManager.saveConfigurations 的守卫读——它是"冷启动要不要
+     * 把 settings.json 改写成新形状"的**唯一判据**，所以判定只能有一处。
+     *
+     * 文件缺失、为空、整份解不开都**不**置 true：那三种情况下内存里留的是内置默认值，
+     * 拿它们去写盘等于用一份空配置盖掉磁盘上那份（可能只是坏了一小段、人工还能救的）文件。
+     * 判据挂在记录对象上而不是让 ConfigManager 自己再看一眼正文，是为了不让"什么算老形状"
+     * 出现第二个现场——那正是 `wireguard` 这个键名一度散在六处的坏法。
+     */
+    legacyFlatShape: boolean = false;
+
+    constructor() {
+        super('SettingsRecordRoot');
+        this.wireGuard = new WireGuardSettings();
+        this.startup = new StartupSettings();
+    }
+
+    protected doSerialize(): object {
+        const obj: object = new Object();
+        obj['wireguard'] = this.wireGuard.Serialize();
+        obj['startup'] = this.startup.Serialize();
+        return obj;
+    }
+
+    protected doFill(input: object): void {
+        // JSON.parse('null') 会在这儿进来：在 null 上取属性是会抛的，而这一抛会被 parseRecordText
+        // 吞成"整份 settings.json 读不出"。用 !input 而不是逐个比 null/undefined，见 parseLaunchPayload。
+        if (!input) {
+            return;
+        }
+        const raw: Object | undefined = input['wireguard'];
+        const hasWireGuardSection = typeof raw === 'object' && raw !== null;
+        // 有 wireguard 这个键就按新形状读；没有（老形状）或者它根本不是对象，就退回拿顶层当
+        // WireGuard 段读——老文件里那 7 个字段本来就在顶层，多出来的 startup 键会被逐键白名单忽略。
+        const wgSection = hasWireGuardSection ? raw as object : input;
+        this.legacyFlatShape = !hasWireGuardSection;
+        const wireGuard = new WireGuardSettings();
+        try {
+            wireGuard.Fill(wgSection);
+            // 赋值放在 Fill 之后：一段读不出时留的是默认值，不是"填了一半"的那个实例。
+            this.wireGuard = wireGuard;
+        } catch (error) {
+            Logger.Warn(TAG, `settings.json: the wireguard section is unreadable, keeping its defaults`);
+        }
+
+        const startupRaw: Object | undefined = input['startup'];
+        // 没有这一段不是错误：老配置里没有它（它整个是这一版新加的），StartupSettings 的默认值
+        // 就是"不自动连、跟着上次"。
+        if (typeof startupRaw === 'object' && startupRaw !== null) {
+            const startup = new StartupSettings();
+            try {
+                startup.Fill(startupRaw as object);
+                this.startup = startup;
+            } catch (error) {
+                Logger.Warn(TAG, `settings.json: the startup section is unreadable, keeping its defaults`);
+            }
+        }
+    }
+}
+
+/**
  * 一次改动要落盘的东西。path 一律相对配置目录，用的就是 backup/BackupModel 那套词汇
  * （GROUPS_FILE / CONNECTIONS_INDEX_FILE / SETTINGS_FILE / connectionConfigPath）——原先
  * ConfigManager 自己又拼了一遍 connections/<id>.json，两处不同源就是备份读不到配置的入口。
@@ -180,6 +263,16 @@ export interface IIngestFlags {
     defaultsSeeded: boolean;
     /** 任一份索引"有正文但读不出"（文件缺失或为空不算）。这是"整份被吞成空"的现场证据。 */
     unreadableIndex: boolean;
+    /**
+     * settings.json 这一份是**老形状**（顶层没有 `wireguard` 键）。与 migrationNeeded 同一条
+     * 语义、不同的文件：它回答"冷启动要不要把 settings.json 改写成新形状"。
+     *
+     * **文件缺失、为空、整份读不出都是 false**（见 SettingsRecordRoot.legacyFlatShape）：
+     * 那三种情况下内存里留的是内置默认值，拿它们去写盘就等于用空配置盖掉磁盘上那份文件。
+     * 判据与 groups.json 那段 legacy 索引一样只有一处，落盘侧的守卫在
+     * ConfigManager.saveConfigurations。
+     */
+    settingsShapeOutdated: boolean;
 }
 
 function noChanges(): IConfigChanges {
@@ -458,13 +551,15 @@ export class ConfigModel {
     @Trace private groups: Map<string, IGroup> = new Map();
     @Trace private connections: Map<string, Connection> = new Map();
     @Trace private wgSettings: WireGuardSettings = new WireGuardSettings();
+    @Trace private startupSettings: StartupSettings = new StartupSettings();
     private readonly makeId: ConfigIdGenerator;
     /**
      * 最近一次 ingestRecords 的现场结果（语义见 IIngestFlags）。初始全 false 的含义是
      * "还没读过盘"：此时 saveConfigurations 的守卫会走"无迁移，跳过"那一支，
      * 与没有 load 就没有可写内容的直觉一致。
      */
-    private ingestFlags: IIngestFlags = { migrationNeeded: false, defaultsSeeded: false, unreadableIndex: false };
+    private ingestFlags: IIngestFlags = { migrationNeeded: false, defaultsSeeded: false, unreadableIndex: false,
+        settingsShapeOutdated: false };
 
     constructor(makeId: ConfigIdGenerator) {
         this.makeId = makeId;
@@ -485,6 +580,10 @@ export class ConfigModel {
         return this.wgSettings;
     }
 
+    public get startup(): StartupSettings {
+        return this.startupSettings;
+    }
+
     /** 最近一次 ingestRecords 的现场结果，只读。守卫逻辑在 ConfigManager.saveConfigurations。 */
     public get lastIngestFlags(): IIngestFlags {
         return this.ingestFlags;
@@ -492,6 +591,11 @@ export class ConfigModel {
 
     public setWireGuard(settings: WireGuardSettings): void {
         this.wgSettings = settings;
+    }
+
+    /** 与 setWireGuard 对称：settings.json 只在落盘成功之后才推进它（见 saveStartupSettings）。 */
+    public setStartup(startup: StartupSettings): void {
+        this.startupSettings = startup;
     }
 
     public getConnection(connId: string): Connection | undefined {
@@ -516,6 +620,9 @@ export class ConfigModel {
         this.groups.clear();
         this.connections.clear();
         this.wgSettings = new WireGuardSettings();
+        // 两份设置一起复位：reloadConfigurations() 走的就是这个，漏一份就是"上一轮的启动设置
+        // 粘到下一轮"，而 settings.json 里没有那一段时读侧无从纠正（缺失 = 保留内存里的值）。
+        this.startupSettings = new StartupSettings();
     }
 
     // ---------------------------------------------------------------- 读：摊平的文件文本 → 内存
@@ -540,6 +647,7 @@ export class ConfigModel {
         const merged: Map<string, Connection> = new Map();
         let migrationNeeded = false;
         let unreadableIndex = false;
+        let settingsShapeOutdated = false;
 
         const index = parseRecordText(ConnectionsIndexRoot, connectionsText, CONNECTIONS_INDEX_FILE);
         if (index !== undefined) {
@@ -577,10 +685,15 @@ export class ConfigModel {
             this.connections.set(connection.id, connection);
         }
 
-        // settings.json 缺失或读不出时按 undefined 处理，这里保留内置默认值。
-        const wgSettings = parseRecordText(WireGuardSettings, settingsText, SETTINGS_FILE);
-        if (wgSettings !== undefined) {
-            this.wgSettings = wgSettings;
+        // settings.json 缺失或读不出时按 undefined 处理，这里保留内置默认值（两份都是：
+        // 一段坏掉由 SettingsRecordRoot 自己兜住默认值，整份读不出才走到这里）。
+        // settingsShapeOutdated 只在"读得出正文、且顶层没有 wireguard 键"时为 true
+        // ——上面这个 if 不进就是 false，所以文件缺失与整份读不出天然不会触发回写。
+        const settings = parseRecordText(SettingsRecordRoot, settingsText, SETTINGS_FILE);
+        if (settings !== undefined) {
+            this.wgSettings = settings.wireGuard;
+            this.startupSettings = settings.startup;
+            settingsShapeOutdated = settings.legacyFlatShape;
         }
 
         // 标志只在 ingestRecords 的语境里取用：seedDefaultGroups 也被独立调用（那是补种，
@@ -588,7 +701,7 @@ export class ConfigModel {
         const defaultsSeeded = !this.groups.has(DEFAULT_GROUP_ID) || !this.groups.has(SUBSCRIPTION_GROUP_ID);
         this.seedDefaultGroups();
         this.ingestFlags = { migrationNeeded: migrationNeeded, defaultsSeeded: defaultsSeeded,
-            unreadableIndex: unreadableIndex };
+            unreadableIndex: unreadableIndex, settingsShapeOutdated: settingsShapeOutdated };
     }
 
     /**
@@ -661,9 +774,21 @@ export class ConfigModel {
         }
     }
 
-    /** 传实例而不是用当前值：settings.json 只在写成功后才推进内存（见 saveWireGuardSettings）。 */
-    public renderSettingsRecord(settings: WireGuardSettings): IBackupFileEntry {
-        return { path: SETTINGS_FILE, content: renderRecordText(settings) };
+    /**
+     * settings.json：`wireguard` + `startup` 两段一起写。
+     *
+     * **传实例而不是用当前值**：settings.json 只在写成功后才推进内存（见 saveWireGuardSettings /
+     * saveStartupSettings），渲染器要能渲染"还没存上的那一份"。
+     * 传**两份**而不是只传要改的那一份，是因为这个文件是一整份 TRUNC 重写：只渲染其中一段，
+     * 另一段就会在这一次写入里被抹成默认值——"在设置页改了 WireGuard 参数，自动连接设置没了"
+     * 就是这么来的。两个调用点（ConfigManager.saveWireGuardSettings / saveStartupSettings）
+     * 各自把另一段从内存里的当前值带上。
+     */
+    public renderSettingsRecord(wireGuard: WireGuardSettings, startup: StartupSettings): IBackupFileEntry {
+        const root = new SettingsRecordRoot();
+        root.wireGuard = wireGuard;
+        root.startup = startup;
+        return { path: SETTINGS_FILE, content: renderRecordText(root) };
     }
 
     public renderConnectionRecord(connId: string, content: ConfigRoot): IBackupFileEntry {

@@ -41,6 +41,14 @@ export namespace VpnLauncher {
     /**
      * @param connId 选中的连接；空串就是没选中
      * @param isRestarting 调用方（界面）知道内核当前是不是 Started；这里只按它决定要不要延时
+     *
+     * "上次成功启动的那一条"只在真的走到起内核那一步之后才推进：下面几条提前返回
+     * （没选中 / 配置读不出 / 装配失败 / 起扩展的请求没发出去）都不动它——照 Qv2ray
+     * StartConnection 的语义，起失败不该把 lastConnectedId 改成一条其实没起来的连接。
+     *
+     * 返回的 `failure === undefined` 的含义是"**请求发出去了**"，不是"内核起来了"：
+     * 内核自己起了又崩走的是另一条路（KernelEventType.Crashed 广播，见 LaunchFailure
+     * 的 ExtensionStartFailed）。**重启路径例外**——那时这个返回值永远是 undefined。
      */
     export async function start(connId: string, mode: LaunchMode, isRestarting: boolean): Promise<ILaunchOutcome> {
         if (connId.length === 0) {
@@ -66,11 +74,17 @@ export namespace VpnLauncher {
         // 这里刻意不带 StopVCore：内核是在 VpnAbility 里起的，由它自己的 onDestroy 停。
         await stopExtensionOnly();
         if (isRestarting) {
+            // **这条路上的失败回报不到返回值上**：真正起内核的那一次在 500ms 定时器里，
+            // 而 start() 在这里就已经返回了。它的成败只能落日志（launchAndRemember 里那条
+            // Logger.Error），调用方拿到的是"没有 failure"——别把这个 `{}` 读成"起来了"。
+            // 要修得把定时器改成可 await 的，那是改时序，不在本包的范围内。
             setTimeout((): void => {
-                void launch(payload);
+                void launchAndRemember(payload, connId, mode);
             }, RESTART_DELAY_MS);
-        } else {
-            await launch(payload);
+            return {};
+        }
+        if (!await launchAndRemember(payload, connId, mode)) {
+            return { failure: LaunchFailure.ExtensionStartFailed };
         }
         return {};
     }
@@ -85,15 +99,44 @@ export namespace VpnLauncher {
     }
 
     /**
-     * 顺序照旧：断开旧会话 →（重启时延时）→ 清日志 → 起。之前清日志写在界面里的
-     * doStartKernel 开头，也就是 stop 之后，这里保持一样。
+     * 顺序照旧：断开旧会话 →（重启时延时）→ 清日志 → 起 → 记住这一次。
+     * 之前清日志写在界面里的 doStartKernel 开头，也就是 stop 之后，这里保持一样。
+     *
+     * "记住"（ConfigManager.rememberLastLaunch）放在起之后、且**不在** stopExtensionOnly
+     * 之前：放在之前的话，一次连配置都没读出来的点击就会把"上次成功启动的"推进到一个
+     * 马上要被停掉的会话上。重启路径（isRestarting）也记，记的就是这一次要的 connId/mode
+     * ——延时里真正起的那一次才代表"上次"，所以记的步骤跟着 launch 一起挪进定时器。
+     *
+     * 对 rememberLastLaunch 的依赖（契约在那一侧）：返回 void 且**不抛**——落盘失败只影响
+     * "下次自动连谁"，不该把一次已经起来的 VPN 变成失败。这里刻意不 catch：它一抛的话
+     * 抛的是 start() 的返回值，而那个值是界面正在用的成功/失败信号（非重启路径上 await 它）。
+     *
+     * @returns "这一次的请求有没有发出去"。原样透传给 start() 折成
+     *          LaunchFailure.ExtensionStartFailed，也决定要不要推进 lastConnectionId。
+     *          **重启路径上这个返回值没人接**（start() 早已返回，见那里的注释）——
+     *          所以那条路上的失败只有这一句日志，别假装它能被回报。
      */
-    async function launch(payload: ILaunchPayload): Promise<void> {
-        await prepareKernelLogFiles();
-        await startExtension(payload);
+    async function launchAndRemember(payload: ILaunchPayload, connId: string,
+        mode: LaunchMode): Promise<boolean> {
+        const started = await launch(payload);
+        if (!started) {
+            Logger.Error(TAG, `the vpn extension was not started, ${connId} is not remembered as the last launch`);
+            return false;
+        }
+        await ConfigManager.rememberLastLaunch(connId, mode);
+        return true;
     }
 
-    async function startExtension(payload: ILaunchPayload): Promise<void> {
+    /**
+     * 返回"这一次的请求有没有发出去"。发失败（startVpnExtensionAbility 抛）不算成功：
+     * 照 Qv2ray 的 StartConnection 的语义，起失败就不该推进 lastConnectedId。
+     */
+    async function launch(payload: ILaunchPayload): Promise<boolean> {
+        await prepareKernelLogFiles();
+        return await startExtension(payload);
+    }
+
+    async function startExtension(payload: ILaunchPayload): Promise<boolean> {
         // 键名走 LAUNCH_PAYLOAD_PARAM，读它的是 VpnAbility.parseStartParams。
         const parameters: Record<string, Object> = {};
         parameters[LAUNCH_PAYLOAD_PARAM] = JSON.stringify(payload);
@@ -106,13 +149,14 @@ export namespace VpnLauncher {
             await vpnExtension.startVpnExtensionAbility(want);
         } catch (e) {
             Logger.Error(TAG, `failed to start VpnAbility: ${JSON.stringify(e)}`);
-            return;
+            return false;
         }
         Logger.Info(TAG, `VpnAbility start requested`);
         // 启动成功后绑定 :vpn（memmgr 回收优先级 + 断开信号，见 VpnHostBinding 文件头）。
         // 重启路径上 start() 开头的 stopExtensionOnly() 不走 stop()、不解绑，旧连接可能还在
         // ——bind() 的幂等处理（已绑定先 release）覆盖这条路径。
         VpnHostBinding.bind();
+        return true;
     }
 
     async function stopExtensionOnly(): Promise<void> {

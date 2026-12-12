@@ -133,6 +133,54 @@
       "value": "Import Notes"
     },
     {
+      "name": "startup_section_title",
+      "value": "Startup"
+    },
+    {
+      "name": "startup_note",
+      "value": "Applied when the app starts and the home page finishes loading."
+    },
+    {
+      "name": "startup_auto_connect",
+      "value": "Auto connect"
+    },
+    {
+      "name": "startup_auto_connect_none",
+      "value": "None"
+    },
+    {
+      "name": "startup_auto_connect_last",
+      "value": "Last connected"
+    },
+    {
+      "name": "startup_auto_connect_fixed",
+      "value": "Fixed connection"
+    },
+    {
+      "name": "startup_fixed_connection",
+      "value": "Connection"
+    },
+    {
+      "name": "startup_fixed_connection_missing",
+      "value": "No longer in the list"
+    },
+    {
+      "name": "startup_mode",
+      "value": "Startup mode"
+    },
+    {
+      "name": "startup_mode_follow_last",
+      "value": "Follow last"
+    },
+    {
+      "name": "startup_mode_wg_only",
+      "value": "WG Only"
+    },
+    {
+      "name": "startup_mode_full",
+      "value": "Full"
+    },
+    {
       "name": "wg_note",
       "value": "Feeds the \"wg-outbound\" generated for every VPN session, effective on next start."
     },
@@ -359,6 +407,10 @@
     {
       "name": "err_kernel_start_failed",
       "value": "The kernel failed to start and gave no details"
+    },
+    {
+      "name": "err_startup_connection_missing",
+      "value": "The auto-connected configuration no longer exists"
     },
     {
       "name": "backup_section_title",

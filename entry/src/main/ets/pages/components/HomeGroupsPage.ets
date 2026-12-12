@@ -536,6 +536,14 @@ export struct HomeGroupsPage {
             .width('100%')
             .height('100%')
             .align(Alignment.Top)
+            // 页面底色压一档，组行卡与组表单卡的层次才成立（与 Settings 页同一手法）：
+            // 浅色下 comp_background_list_card 解析为纯白，而本页此前没有页面级背景、
+            // 默认底色也是白——白上白，两处卡片的边界完全消失。修复方向是把页面底色压下去、
+            // 卡片保持白卡，而不是换卡片色。落点选 Scroll：它是 NavDestination 里承载整页
+            // 内容区的容器（100%×100%），与 Settings 的取舍相同——染它即可覆盖整页内容区；
+            // 标题栏由系统按自己的 token 画，不受影响。
+            // 深色下该 token 为纯黑，与卡片（51,51,51 一档亮卡）拉开层次，视觉中性。
+            .backgroundColor($r('sys.color.ohos_id_color_sub_background'))
         }
         .title($r('app.string.groups_title'))
     }

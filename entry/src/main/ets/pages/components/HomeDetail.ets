@@ -140,11 +140,32 @@ export struct HomeConnectionDetail {
         if (outcome.failure === undefined) {
             return;
         }
-        // 装配失败不会触发任何内核事件，必须在这里说明；缺的是哪一种要分开讲，
-        // 光说"启动失败"用户不知道该选连接还是该修配置。
-        await this.showNotice(outcome.failure === LaunchFailure.ConfigUnreadable
-            ? $r('app.string.err_config_unreadable')
-            : $r('app.string.err_no_connection_selected'));
+        // 装配失败与"起扩展的请求没发出去"都不会触发任何内核事件，必须在这里说明；
+        // 缺的是哪一种要分开讲，光说"启动失败"用户不知道该选连接还是该修配置。
+        // **内核自己崩了不在这条路上**：那一条走 KernelEventType.Crashed 的监听（pages/Home.ets），
+        // 每个 Crashed 事件对应一个弹窗，这里不要抢着再弹一个。
+        await this.showNotice(this.startFailureMessage(outcome.failure));
+    }
+
+    /**
+     * LaunchFailure → 文案。**逐成员判定，不写"X ? A : B"的三元**：三元把"其余"折成一种，
+     * 于是新加的成员会静默落到那条兜底文案上——ExtensionStartFailed 掉进
+     * `err_no_connection_selected` 就是这个坏法（用户明明已经选中了这条，弹"请先选择一个连接"
+     * 只会让人去找那个下拉框）。枚举没有穷尽性检查，加成员时编译器不会报错，
+     * 所以这里写成 switch 并且**每个成员都显式出现**：漏一个会掉进 default，
+     * 而 default 给的是"说不出来"那一条（err_kernel_start_failed），不是猜一个具体原因。
+     */
+    private startFailureMessage(failure: LaunchFailure): ResourceStr {
+        switch (failure) {
+            case LaunchFailure.NoConnectionSelected:
+                return $r('app.string.err_no_connection_selected');
+            case LaunchFailure.ConfigUnreadable:
+                return $r('app.string.err_config_unreadable');
+            case LaunchFailure.ExtensionStartFailed:
+                return $r('app.string.err_kernel_start_failed');
+            default:
+                return $r('app.string.err_kernel_start_failed');
+        }
     }
 
     private async showNotice(message: ResourceStr): Promise<void> {
