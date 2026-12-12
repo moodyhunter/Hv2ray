@@ -6,6 +6,7 @@ import Logger from '../utils/Logging';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
 import { ConfigManager } from '../core/config/ConfigManager';
 import { GeoStore } from '../core/geo/GeoStore';
+import { VpnHostBinding } from '../core/vpnlaunch/VpnHostBinding';
 import { VPN_ABILITY_NAME } from '../core/vpnlaunch/LaunchModel';
 
 const TAG = "Hv2ray-EntryAbility";
@@ -19,6 +20,11 @@ export default class EntryAbility extends UIAbility {
             Logger.Error(TAG, `setColorMode failed?`);
         }
         Logger.Info(TAG, "onCreate");
+        // 把 UIAbilityContext 注入宿主绑定模块：connectServiceExtensionAbility 只在
+        // UIAbilityContext 这一级的 context 上，ApplicationContext / 基类 Context 都没有。
+        // 已知缺口：应用冷启动而 VPN 已在跑（上一会话遗留的 :vpn）时没有新的启动事件，
+        // 这一次冷启动不会挂上绑定，要等下一次 start/stop——等方案 A 的期望状态补上。
+        VpnHostBinding.setHostContext(this.context);
         await ConfigManager.loadConfigurations();
         await ConfigManager.saveConfigurations();
         await this.prepareGeoAssets();

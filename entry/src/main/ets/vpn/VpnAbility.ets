@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 import { vpnExtension, VpnExtensionAbility } from '@kit.NetworkKit';
 import { Want } from '@kit.AbilityKit';
+import { rpc } from '@kit.IPCKit';
 import Logger from '../utils/Logging';
 import native from 'libnative.so';
 import { KernelEventType, Stat } from '../utils/Common';
@@ -17,6 +18,20 @@ import {
 
 const TAG = "Hv2ray-VpnAbility";
 const TUN_IP = "198.18.0.1";
+
+/**
+ * 主进程绑定用的空 RemoteObject：descriptor 只是个身份串，不承载任何 IPC 业务。
+ * 为什么有下面 onConnect/onDisconnect 这两个"多出来的"回调：系统按约定调用
+ * VpnExtensionAbility 类型声明里**没有**的这两个方法（未文档化行为，ArkClash 在
+ * API 26 真机验证成立）。绑定本身只为两件事：把 :vpn 的 memmgr 回收优先级从 500
+ * 降到 min(主进程)+100，以及让主进程的 onDisconnect 成为":vpn 死了"的推送信号。
+ * 详见 core/vpnlaunch/VpnHostBinding.ets 的文件头。
+ */
+class HostBinding extends rpc.RemoteObject {
+    constructor() {
+        super('me.moody.hv2ray.vpn.host');
+    }
+}
 
 export class VpnAbility extends VpnExtensionAbility {
     private vpnConnection: vpnExtension.VpnConnection = null!;
@@ -122,6 +137,16 @@ export class VpnAbility extends VpnExtensionAbility {
                 this.kernelCrashed = true;
                 this.cleanupVpn();
             });
+    }
+
+    /** 主进程 connectServiceExtensionAbility 成功时被系统调用；本类不承载业务，返回空实现即可。 */
+    onConnect(_want: Want): rpc.RemoteObject {
+        Logger.Info(TAG, `host binding connected`);
+        return new HostBinding();
+    }
+
+    /** 绑定断开时系统调用；:vpn 侧无需处理——主进程那侧的 onDisconnect 才是死亡信号。 */
+    onDisconnect(_want: Want): void {
     }
 
     private async cleanupVpn() {

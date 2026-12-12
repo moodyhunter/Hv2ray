@@ -15,6 +15,7 @@ import { BUNDLE_NAME } from 'BuildProfile';
 import { ConfigManager } from '../config/ConfigManager';
 import { VCoreManager } from '../../vpn/VCoreManager';
 import Logger from '../../utils/Logging';
+import { VpnHostBinding } from './VpnHostBinding';
 import {
     assemble,
     ILaunchPayload,
@@ -77,6 +78,9 @@ export namespace VpnLauncher {
     /** 界面主动停止：内核与扩展能力都要停掉（原 HomeCommon.stopKernel）。 */
     export async function stop(): Promise<void> {
         VCoreManager.StopVCore();
+        // 完整停止扩展前先解绑：已绑定的扩展未必随 stop 立即销毁（ArkClash 的经验），
+        // 留着连接只会让绑定状态与真实进程状态脱节。
+        await VpnHostBinding.release();
         await stopExtensionOnly();
     }
 
@@ -105,6 +109,10 @@ export namespace VpnLauncher {
             return;
         }
         Logger.Info(TAG, `VpnAbility start requested`);
+        // 启动成功后绑定 :vpn（memmgr 回收优先级 + 断开信号，见 VpnHostBinding 文件头）。
+        // 重启路径上 start() 开头的 stopExtensionOnly() 不走 stop()、不解绑，旧连接可能还在
+        // ——bind() 的幂等处理（已绑定先 release）覆盖这条路径。
+        VpnHostBinding.bind();
     }
 
     async function stopExtensionOnly(): Promise<void> {
