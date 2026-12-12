@@ -338,9 +338,11 @@ export default function launchPlanTest() {
             expect(tun['enablePromiscuousMode'] === true).assertTrue();
             expect(tun['enableSpoofing'] === true).assertTrue();
             // 嗅探是"域名路由能不能生效"的前提，destinationOverride 少了哪一项都是行为变化。
+            // "quic" 是刻意不在这里的：它会把 QUIC 目的地覆写成 SNI 域名，域名目的地的 UDP 进
+            // wg-outbound 会撞上 v5.48.0 UDP 分支没有域名解析的 panic（详见 Generation.ets 的注释）。
             const sniffing = mapOf(tun, 'sniffingSettings');
             expect(sniffing['enabled'] === true).assertTrue();
-            expect(JSON.stringify(sniffing['destinationOverride'])).assertEqual('["http","tls","quic"]');
+            expect(JSON.stringify(sniffing['destinationOverride'])).assertEqual('["http","tls"]');
             expect(sniffing['metadataOnly'] === false).assertTrue();
         });
 

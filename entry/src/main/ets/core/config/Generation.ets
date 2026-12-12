@@ -105,7 +105,17 @@ export class ConfigurationBuilder {
             "enableSpoofing": true,
             "sniffingSettings": {
                 enabled: true,
-                destinationOverride: ["http", "tls", "quic"],
+                // destinationOverride 里**刻意没有 "quic"**：quic 嗅探会把 QUIC 连接的目的地从 IP
+                // 覆写成 SNI 域名，而预编译内核（v2fly/v2ray-core v5.48.0）的 wireguard 出站只有
+                // TCP 分支解析域名（resolveDNSName），UDP 分支直接 destination.Address.IP()——
+                // 域名目的地的 UDP 流量命中头部规则进 wg-outbound 就触发
+                // panic("Calling IP() on a DomainAddress.")，Go panic 无 recover，整个 :vpn 进程
+                // SIGABRT（2026-12-12 真机：WgOnly 模式访问某个 WG 网段内的自建域名的 QUIC 崩过）。
+                // 去掉 "quic" 后 QUIC 目的地保持 IP，头部 geoip 规则按 IP 命中，UDP 分支不再遇到域名。
+                // 代价是 QUIC 失去按域名分流（本配置的头部规则与 geoip-cn 都有 IP 路径，可忽略；
+                // 只有 geosite-cn 对 QUIC 的域名匹配失效）。上游 master 的 UDP 分支至今未修，
+                // 将来内核修复后可以再评估加回来。
+                destinationOverride: ["http", "tls"],
                 metadataOnly: false,
             }
         };
