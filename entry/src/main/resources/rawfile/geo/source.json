@@ -1,0 +1,32 @@
+{
+  "generated_at": "2026-12-12",
+  "geosite": {
+    "source_repo": "v2fly/domain-list-community",
+    "release_tag": "20261210040053",
+    "release_published_at": "2026-12-10T04:01:02Z",
+    "source_asset": "dlc.dat",
+    "target_file": "geosite.dat",
+    "sha256": "acd4b662cda2127a2053473461a81cdc5c0ab0e3e1bfdb131707b2b08fb458fd",
+    "size_bytes": 2433644,
+    "license": "MIT",
+    "license_source": "https://github.com/v2fly/domain-list-community/blob/master/LICENSE",
+    "sha256_verified": true,
+    "sha256_source_asset": "dlc.dat.sha256sum"
+  },
+  "geoip": {
+    "source_repo": "v2fly/geoip",
+    "release_tag": "202612050636",
+    "release_published_at": "2026-12-05T06:36:27Z",
+    "source_asset": "cn.dat",
+    "target_file": "geoip.dat",
+    "sha256": "37d5b4f464305e0b3fa4efd99a1b8c7de51acd26daee483ce2e56b809a3ef96b",
+    "size_bytes": 238553,
+    "license": "CC-BY-SA-4.0",
+    "license_source": "https://github.com/v2fly/geoip#license",
+    "underlying_data_license": "CC-BY-4.0",
+    "underlying_data_source": "DB-IP https://db-ip.com",
+    "sha256_verified": true,
+    "sha256_source_asset": "cn.dat.sha256sum"
+  },
+  "notes": "两份 dat 的顶层条目名都是大写（geosite 为 'CN'，geoip 为 'CN'）：这是 v2fly 上游的既定写法，不是下载错误。内核在解析 geoip:/geosite: 规则码时会 strings.ToUpper()，所以配置里写小写 'cn' 能命中。"
+}

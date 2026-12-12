@@ -515,6 +515,66 @@
     {
       "name": "msg_group_imported",
       "value": "已导入到分组："
+    },
+    {
+      "name": "geo_section_title",
+      "value": "分流数据"
+    },
+    {
+      "name": "geo_note",
+      "value": "路由规则用来判断国内域名与 IP 的 geosite / geoip 数据，随应用一起打包。冷启动只在缺失时把它拷出来；下面的按钮会用本应用内置的那一份覆盖本机现有的数据。"
+    },
+    {
+      "name": "geo_preset_label",
+      "value": "内置数据："
+    },
+    {
+      "name": "geo_source_label",
+      "value": "数据来源："
+    },
+    {
+      "name": "geo_underlying_label",
+      "value": "底层 IP 数据"
+    },
+    {
+      "name": "geo_attr_segment",
+      "value": "%s %s（%s）"
+    },
+    {
+      "name": "geo_local_label",
+      "value": "本地："
+    },
+    {
+      "name": "geo_unknown",
+      "value": "未知"
+    },
+    {
+      "name": "geo_not_preset",
+      "value": "未预置"
+    },
+    {
+      "name": "btn_geo_install",
+      "value": "安装内置数据"
+    },
+    {
+      "name": "btn_geo_replace",
+      "value": "替换为内置数据"
+    },
+    {
+      "name": "geo_replace_confirm_title",
+      "value": "替换分流数据"
+    },
+    {
+      "name": "geo_replace_confirm_message",
+      "value": "两份数据都会被本应用内置的那一份覆盖。正在运行的 VPN 会话仍握着旧数据，替换后需要重新启动 VPN 才生效。"
+    },
+    {
+      "name": "msg_geo_replace_done",
+      "value": "分流数据已替换"
+    },
+    {
+      "name": "msg_geo_replace_failed",
+      "value": "分流数据写入失败"
     }
   ]
 }

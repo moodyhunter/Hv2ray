@@ -1,0 +1,3 @@
+# 预置 geo 数据体积大（两份 .dat 共约 2.6MB）且可按同目录 source.json 记的来源重新取得，不进版本库。
+# 写法跟随 entry/src/main/cpp/core/.gitignore 的先例（预编译产物不进库、由说明书指回来源）。
+*.dat

@@ -519,6 +519,66 @@
     {
       "name": "msg_group_imported",
       "value": "Imported into group: "
+    },
+    {
+      "name": "geo_section_title",
+      "value": "Geo data"
+    },
+    {
+      "name": "geo_note",
+      "value": "The bundled geosite / geoip data behind the direct-connection rules. It is only copied out when missing; the button below overwrites the local copy with the one bundled in this build."
+    },
+    {
+      "name": "geo_preset_label",
+      "value": "Bundled: "
+    },
+    {
+      "name": "geo_source_label",
+      "value": "Source: "
+    },
+    {
+      "name": "geo_underlying_label",
+      "value": "Underlying IP data"
+    },
+    {
+      "name": "geo_attr_segment",
+      "value": "%s %s (%s)"
+    },
+    {
+      "name": "geo_local_label",
+      "value": "Local: "
+    },
+    {
+      "name": "geo_unknown",
+      "value": "unknown"
+    },
+    {
+      "name": "geo_not_preset",
+      "value": "not installed"
+    },
+    {
+      "name": "btn_geo_install",
+      "value": "Install bundled data"
+    },
+    {
+      "name": "btn_geo_replace",
+      "value": "Replace with bundled data"
+    },
+    {
+      "name": "geo_replace_confirm_title",
+      "value": "Replace geo data"
+    },
+    {
+      "name": "geo_replace_confirm_message",
+      "value": "Both files will be overwritten with the copy bundled in this build. A running VPN session keeps the old data, so restart the VPN for it to take effect."
+    },
+    {
+      "name": "msg_geo_replace_done",
+      "value": "Geo data replaced"
+    },
+    {
+      "name": "msg_geo_replace_failed",
+      "value": "Failed to write the geo data"
     }
   ]
 }

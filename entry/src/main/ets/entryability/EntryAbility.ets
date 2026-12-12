@@ -5,6 +5,7 @@ import { BUNDLE_NAME } from 'BuildProfile';
 import Logger from '../utils/Logging';
 import backgroundTaskManager from '@ohos.resourceschedule.backgroundTaskManager';
 import { ConfigManager } from '../core/config/ConfigManager';
+import { GeoStore } from '../core/geo/GeoStore';
 import { VPN_ABILITY_NAME } from '../core/vpnlaunch/LaunchModel';
 
 const TAG = "Hv2ray-EntryAbility";
@@ -20,7 +21,32 @@ export default class EntryAbility extends UIAbility {
         Logger.Info(TAG, "onCreate");
         await ConfigManager.loadConfigurations();
         await ConfigManager.saveConfigurations();
+        await this.prepareGeoAssets();
         await this.startBackgroundRunning();
+    }
+
+    /**
+     * 把包里预置的 geosite / geoip 补到沙箱那两条固定路径。语义在 core/geo/GeoAssets.ets：
+     * **目标不存在才创建**，已存在就完全不碰（不比对版本、不随应用升级重拷），唯一的更新出口是设置页那个按钮。
+     *
+     * 放在冷启动而不是"点启动 VPN 时"：路由规则里那两条 geo 直连规则（core/config/Generation.ets）
+     * 按常量指这两个文件，缺文件的表现是静默的"国内域名没走直连"，越晚补越难归因。
+     *
+     * 失败只落日志、**不弹窗也不阻断启动**（照 VpnLauncher 的做法）：geo 缺失最多是那两条规则落空，
+     * 而"缺 geo 文件时内核到底会怎样"还没在真机上验过，不在这里替它做决定。
+     */
+    private async prepareGeoAssets(): Promise<void> {
+        try {
+            const result = await GeoStore.ensureGeoAssets(this.context);
+            Logger.Info(TAG, `geo assets ready, ${result.copiedCount} created, ${result.failedCount} failed`);
+            for (const failure of result.failures) {
+                Logger.Error(TAG, `geo asset: ${failure}`);
+            }
+        } catch (error) {
+            // GeoStore 内部已经兜住了每一条 IO 失败，这里只是不让一次意外抛断冷启动——
+            // 抛出去等于 onCreate 失败，而那跟"少一份 geo 数据"完全不成比例。
+            Logger.Error(TAG, `failed to prepare the geo assets: ${JSON.stringify(error)}`);
+        }
     }
 
     async onWindowStageCreate(windowStage: window.WindowStage): Promise<void> {
