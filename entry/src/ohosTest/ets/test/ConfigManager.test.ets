@@ -285,6 +285,97 @@ export default function configManagerTest() {
                 done();
             });
 
+        // -------------------------------------------------------- 冷启动回写的两条守卫（IIngestFlags）
+
+        it('skips_the_index_rewrite_when_there_is_nothing_to_migrate', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // 正常使用中的冷启动：两份索引都在、都是新格式、legacy 段没有可补的 id。
+                // 这时 saveConfigurations 不该重写——每重写一次就多开一次 TRUNC 截断窗口，
+                // 进程在窗口期被杀就留下一份坏文件（"偶尔启动配置列表为空"的来源）。
+                // 判"没重写"用**渲染器写不出来的标记键**：两份记录的 doSerialize 都只写自己
+                // 认识的键，文件被重写一遍标记就消失，比 mtime（秒级精度）稳。
+                await writeTextFile('{"marker":"cm-it-untouched","groups":[{"id":"default",'
+                    + '"name":"Default","connections":["cm-it-keep"]},'
+                    + '{"id":"subscription","name":"Subscription","connections":[]}]}', configPath(GROUPS_FILE));
+                await writeTextFile('{"marker":"cm-it-untouched","connections":[{"id":"cm-it-keep",'
+                    + '"name":"cm-it-kept","metadata":{}}]}', configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.getConnection('cm-it-keep')?.name).assertEqual('cm-it-kept');
+
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                // 标记按夹具里的紧凑写法判（渲染器写出来的是 2 空格缩进的 '"marker": ...'，
+                // 两者不可能同时出现——这一句钉的正是"文件没被重写"）。
+                expect((await readConfigText(GROUPS_FILE)).includes('"marker":"cm-it-untouched"'))
+                    .assertTrue();
+                expect((await readConfigText(CONNECTIONS_INDEX_FILE)).includes('"marker":"cm-it-untouched"'))
+                    .assertTrue();
+                // 跳过的是写盘，不是数据：内存里这一轮读到的东西照常都在。
+                expect(memberIds(DEFAULT_GROUP_ID)).assertEqual('cm-it-keep');
+                done();
+            });
+
+        it('keeps_an_unreadable_groups_json_instead_of_overwriting_it_with_an_empty_config',
+            TestType.FUNCTION, async (done: Function): Promise<void> => {
+                // "整份被吞成空"的现场：groups.json 有正文但解不开、connections.json 没有，
+                // 内存里只剩补种的兜底组。这时回写等于用空配置盖掉磁盘上那份坏文件
+                // （它可能只是坏了一小段），所以守卫要跳过并 Error 落日志。
+                await writeTextFile('{ oops', configPath(GROUPS_FILE));
+                await ConfigManager.reloadConfigurations();
+                // 内存里只剩补种的兜底组（ConfigManager 不交 allConnections 这个 Map，
+                // "没有连接"按组为空 + 没有任何索引来源来表达，与上面那条用例同一手法）。
+                expect(Array.from(ConfigManager.allGroups.keys()).join(','))
+                    .assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
+
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                // 两份都没被动过：坏文件留在原地（留给人救），也没有凭空多出一份空索引。
+                expect(await readConfigText(GROUPS_FILE)).assertEqual('{ oops');
+                expect(fileExists(CONNECTIONS_INDEX_FILE)).assertFalse();
+                done();
+            });
+
+        it('still_rewrites_when_the_memory_is_not_empty_despite_an_unreadable_index',
+            TestType.FUNCTION, async (done: Function): Promise<void> => {
+                // 守卫的另一半：索引坏了一份但另一份把数据撑住了（内存里有连接）——
+                // 这不是"拿空盖好"，照常回写，坏的那份被内存里的完整内容修复。
+                await writeTextFile('{ oops', configPath(GROUPS_FILE));
+                await writeTextFile('{"marker":"cm-it-repaired","connections":[{"id":"cm-it-kept",'
+                    + '"name":"cm-it-kept","metadata":{}}]}', configPath(CONNECTIONS_INDEX_FILE));
+                await ConfigManager.reloadConfigurations();
+                expect(ConfigManager.getConnection('cm-it-kept') !== undefined).assertTrue();
+
+                expect(await ConfigManager.saveConfigurations()).assertTrue();
+                // groups.json 被重写成渲染形状：标记消失、groups 段在（兜底组 + 原样的组）。
+                const groupsText = await readConfigText(GROUPS_FILE);
+                expect(groupsText.includes('"marker"')).assertFalse();
+                expect(groupsText.includes(`"${DEFAULT_GROUP_ID}"`)).assertTrue();
+                expect(groupsText.includes(`"${SUBSCRIPTION_GROUP_ID}"`)).assertTrue();
+                // connections.json 也一起重写（两份索引必须同批写）。
+                expect((await readConfigText(CONNECTIONS_INDEX_FILE)).includes('"cm-it-kept"')).assertTrue();
+                done();
+            });
+
+        it('writes_a_picker_uri_shape_path_with_the_direct_write_branch', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // picker URI（DocumentViewPicker.save() 给的 file://docs/... 这一形状）上
+                // rename 与 .tmp 兄弟文件都没有承诺，writeTextFile 对含 :// 的路径退回直写
+                // （理由写在它的注释里）。这里用 'file://' + 沙箱绝对路径造一个真 URI：
+                // 实测 fs 认这个形状，而且 **:// 出现在沙箱路径中间是不认的**（13900020），
+                // 所以夹具不能写成 'cm-it-uri://probe.json' 那种。
+                // 判别器：把 **目录** 摆在 .tmp 该在的位置上（URI + '.tmp' 指到同一个兄弟文件）
+                // ——原子分支打开它必失败（对目录 open WRITE_ONLY 抛），所以"写成功"只能是
+                // 走了直写分支；旁边一条同形状、不带 :// 的对照证明判别器本身有效。
+                ensureDir(configPath('cm-it-uri-probe.json.tmp'));
+                expect(await writeTextFile('cm-it-uri-body', 'file://' + configPath('cm-it-uri-probe.json')))
+                    .assertTrue();
+                expect(await readConfigText('cm-it-uri-probe.json')).assertEqual('cm-it-uri-body');
+
+                // 对照：同样的"目录挡住 .tmp"，不带 :// → 原子分支 → 失败只回布尔。
+                ensureDir(configPath('cm-it-plain.json.tmp'));
+                expect(await writeTextFile('cm-it-plain-body', configPath('cm-it-plain.json')))
+                    .assertFalse();
+                done();
+            });
+
         // -------------------------------------------------------- 写盘：先删后写的结果
 
         it('writes_the_connection_body_before_the_index', TestType.FUNCTION,

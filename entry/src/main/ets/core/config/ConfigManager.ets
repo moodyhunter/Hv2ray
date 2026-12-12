@@ -448,10 +448,39 @@ export class ConfigManagerImpl {
      * renderIndexRecords 定义）。EntryAbility.onCreate 里 loadConfigurations 之后紧接着的就是这一步，
      * 所以它同时**就是老格式 → 新格式的执行点**：冷启动把 groups.json 里那段 legacy 索引原样搬到
      * connections.json，从此 groups.json 只剩 groups。没有独立的迁移器——读侧的回退通道本身就是迁移通道。
+     *
+     * 两条守卫，语义都来自 model 的 IIngestFlags（那是"这一轮读到了什么"的唯一现场）：
+     * - **无迁移不回写**：老格式没合并过、兜底组也早就在，磁盘上的两份索引与内存同形——重写一遍
+     *   只会白白打开一次 TRUNC 截断窗口（写失败 / 进程被杀都会在这一窗口里留下坏文件），
+     *   所以直接返回 true。截断窗口从"每次启动"缩到"迁移那一次"。
+     * - **不拿空盖好数据**：任一份索引"有正文但读不出"、而内存里除了兜底组什么都没有——这正是
+     *   "整份被 parseRecordText 吞成空"的现场，此时回写等于用空配置盖掉磁盘上那份（可能只是
+     *   坏了一小段、人工还能救的）文件。跳过并 Error 落日志，把决定权留给人。
+     * 布尔的契约不变：跳过也算"落盘成功"（没有失败发生）。reloadConfigurations（还原备份后）
+     * 与各 plan* 路径不走这里，守卫影响不到它们。
      */
     public async saveConfigurations(): Promise<boolean> {
-        Logger.Info(TAG, `saveConfigurations in`)
+        const flags = this.model.lastIngestFlags;
+        if (flags.unreadableIndex && this.model.allConnections.size === 0 && this.onlyBuiltinGroupsRemain()) {
+            Logger.Error(TAG, 'an index file is unreadable and memory holds nothing but the builtin groups; '
+                + 'keeping the files on disk instead of overwriting them with an empty configuration');
+            return true;
+        }
+        if (!flags.migrationNeeded && !flags.defaultsSeeded) {
+            Logger.Info(TAG, 'nothing to migrate at startup, skipping the index rewrite');
+            return true;
+        }
         return await this.applyChanges({ writes: this.model.renderIndexRecords(), deletes: [] });
+    }
+
+    /** 内存里除了兜底组（default / subscription）没有任何别的组。索引读不出时的"空现场"判定用。 */
+    private onlyBuiltinGroupsRemain(): boolean {
+        for (const group of this.model.allGroups.values()) {
+            if (group.id !== DEFAULT_GROUP_ID && group.id !== SUBSCRIPTION_GROUP_ID) {
+                return false;
+            }
+        }
+        return true;
     }
 
     public async saveWireGuardSettings(settings: WireGuardSettings): Promise<boolean> {

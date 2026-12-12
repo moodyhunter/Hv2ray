@@ -166,6 +166,22 @@ export interface IGroupRemovalPlan {
 /** 连接与分组的 id 由它生成。界面给随机串，用例给确定序列，否则断言写不了新建连接的 id。 */
 export type ConfigIdGenerator = () => string;
 
+/**
+ * 一次 ingestRecords 的现场结果，给 ConfigManager.saveConfigurations 的守卫用：
+ * 冷启动的"load 紧接 save"原先**每次启动都无条件重写**两份索引，于是每次启动都有一个
+ * TRUNC 截断窗口；有了这两个"要不要写"的标志，窗口就缩到"真要迁移/补种的那一次"。
+ * 语义只在 ingestRecords 一处记录（seedDefaultGroups 被独立调用时不参与），
+ * 判定在 ConfigModel.test.ets、落盘侧的守卫在 ConfigManager.test.ets 各自钉住。
+ */
+export interface IIngestFlags {
+    /** 本轮真的从 groups.json 的 legacy 段合并进了至少一条 connections.json 里没有的 id（迁移要做）。 */
+    migrationNeeded: boolean;
+    /** seedDefaultGroups 本轮真的补上了兜底组（首启/配置被吞后的补种要做）。 */
+    defaultsSeeded: boolean;
+    /** 任一份索引"有正文但读不出"（文件缺失或为空不算）。这是"整份被吞成空"的现场证据。 */
+    unreadableIndex: boolean;
+}
+
 function noChanges(): IConfigChanges {
     return { writes: [], deletes: [] };
 }
@@ -443,6 +459,12 @@ export class ConfigModel {
     @Trace private connections: Map<string, Connection> = new Map();
     @Trace private wgSettings: WireGuardSettings = new WireGuardSettings();
     private readonly makeId: ConfigIdGenerator;
+    /**
+     * 最近一次 ingestRecords 的现场结果（语义见 IIngestFlags）。初始全 false 的含义是
+     * "还没读过盘"：此时 saveConfigurations 的守卫会走"无迁移，跳过"那一支，
+     * 与没有 load 就没有可写内容的直觉一致。
+     */
+    private ingestFlags: IIngestFlags = { migrationNeeded: false, defaultsSeeded: false, unreadableIndex: false };
 
     constructor(makeId: ConfigIdGenerator) {
         this.makeId = makeId;
@@ -461,6 +483,11 @@ export class ConfigModel {
 
     public get wireGuard(): WireGuardSettings {
         return this.wgSettings;
+    }
+
+    /** 最近一次 ingestRecords 的现场结果，只读。守卫逻辑在 ConfigManager.saveConfigurations。 */
+    public get lastIngestFlags(): IIngestFlags {
+        return this.ingestFlags;
     }
 
     public setWireGuard(settings: WireGuardSettings): void {
@@ -511,12 +538,18 @@ export class ConfigModel {
     public ingestRecords(groupsText: string | undefined, settingsText: string | undefined,
         connectionsText: string | undefined): void {
         const merged: Map<string, Connection> = new Map();
+        let migrationNeeded = false;
+        let unreadableIndex = false;
 
         const index = parseRecordText(ConnectionsIndexRoot, connectionsText, CONNECTIONS_INDEX_FILE);
         if (index !== undefined) {
             for (const connection of index.connections) {
                 merged.set(connection.id, connection);
             }
+        } else if (connectionsText !== undefined && connectionsText.length > 0) {
+            // "有正文但读不出"与"文件缺失/为空"是两回事：前者是写坏的现场（截断窗口留下的半份
+            // JSON），后者是老配置本来就没有这份文件。守卫要区分的就是这个（IIngestFlags）。
+            unreadableIndex = true;
         }
 
         const root = parseRecordText(GroupsRecordRoot, groupsText, GROUPS_FILE);
@@ -531,8 +564,13 @@ export class ConfigModel {
                 // 只补新索引里没有的 id：同一个 id 两处都有时以 connections.json 为准。
                 if (merged.get(connection.id) === undefined) {
                     merged.set(connection.id, connection);
+                    // 只有"真的补进了一条"才算迁移要做：新格式的 groups.json 没有 legacy 段，
+                    // 这里循环空转，标志保持 false——那正是"冷启动不必回写"的常见形状。
+                    migrationNeeded = true;
                 }
             }
+        } else if (groupsText !== undefined && groupsText.length > 0) {
+            unreadableIndex = true;
         }
 
         for (const connection of merged.values()) {
@@ -545,7 +583,12 @@ export class ConfigModel {
             this.wgSettings = wgSettings;
         }
 
+        // 标志只在 ingestRecords 的语境里取用：seedDefaultGroups 也被独立调用（那是补种，
+        // 不是"这一轮读到了什么"），所以在这里先问一句、不让它自己记账。
+        const defaultsSeeded = !this.groups.has(DEFAULT_GROUP_ID) || !this.groups.has(SUBSCRIPTION_GROUP_ID);
         this.seedDefaultGroups();
+        this.ingestFlags = { migrationNeeded: migrationNeeded, defaultsSeeded: defaultsSeeded,
+            unreadableIndex: unreadableIndex };
     }
 
     /**

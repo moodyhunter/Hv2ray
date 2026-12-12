@@ -311,6 +311,86 @@ export default function configModelTest() {
             expect(Array.from(model.allGroups.keys()).join(',')).assertEqual(`${DEFAULT_GROUP_ID},${SUBSCRIPTION_GROUP_ID}`);
         });
 
+        it('reports_migration_needed_only_when_the_legacy_section_contributes_an_id',
+            TestType.FUNCTION, (): void => {
+                // IIngestFlags.migrationNeeded 钉的是"冷启动要不要回写"的第一半：只有 legacy 段
+                // 真的补进了 connections.json 里没有的 id 才算。落盘侧的守卫（ConfigManager 的
+                // "无迁移不回写"）按它决定跳过还是重写，标志一漂，截断窗口就回到"每次启动"。
+                const legacyOnly = new ConfigModel(makeIdSequence());
+                legacyOnly.ingestRecords(legacyGroupsText(
+                    '[{"id":"default","name":"Default","connections":["one"]}]',
+                    '[{"id":"one","name":"n-one","metadata":{}}]'), undefined, undefined);
+                expect(legacyOnly.lastIngestFlags.migrationNeeded).assertTrue();
+
+                // 半迁移：legacy 里的 id 已经全在 connections.json 里——合并没有**补进**任何东西，
+                // 迁移不必做（connections.json 为准，那条规则没产生新事实）。
+                const overlap = new ConfigModel(makeIdSequence());
+                overlap.ingestRecords(legacyGroupsText(
+                    '[{"id":"default","name":"Default","connections":["one"]}]',
+                    '[{"id":"one","name":"from-groups","metadata":{}}]'),
+                undefined, connectionsIndexText('[{"id":"one","name":"from-index","metadata":{}}]'));
+                expect(overlap.lastIngestFlags.migrationNeeded).assertFalse();
+
+                // 纯新格式：两份都在、没有 legacy 段——最常见的冷启动形状，不必回写。
+                const modern = new ConfigModel(makeIdSequence());
+                modern.ingestRecords(
+                    groupsTextOf('[{"id":"default","name":"Default","connections":[]},'
+                        + '{"id":"subscription","name":"Subscription","connections":[]}]'),
+                    undefined, connectionsIndexText('[]'));
+                expect(modern.lastIngestFlags.migrationNeeded).assertFalse();
+                // defaultsSeeded 也在这里钉一半：兜底组都从文件里读到了，没有补种。
+                expect(modern.lastIngestFlags.defaultsSeeded).assertFalse();
+            });
+
+        it('reports_defaults_seeded_only_when_this_round_added_a_builtin_group',
+            TestType.FUNCTION, (): void => {
+                // 首启（三份都读不到）：兜底组是这一轮补的——冷启动必须把补种结果写下去，
+                // 否则"首启两份都没有"这一格永远是空的。
+                const fresh = new ConfigModel(makeIdSequence());
+                fresh.ingestRecords(undefined, undefined, undefined);
+                expect(fresh.lastIngestFlags.defaultsSeeded).assertTrue();
+                expect(fresh.lastIngestFlags.migrationNeeded).assertFalse();
+
+                // 只缺一个兜底组也算补种：磁盘上的 groups.json 少一段就是少一段。
+                const partial = new ConfigModel(makeIdSequence());
+                partial.ingestRecords(
+                    groupsTextOf('[{"id":"default","name":"Default","connections":[]}]'),
+                    undefined, undefined);
+                expect(partial.lastIngestFlags.defaultsSeeded).assertTrue();
+            });
+
+        it('distinguishes_a_missing_file_from_an_unreadable_index', TestType.FUNCTION, (): void => {
+            // IIngestFlags.unreadableIndex 钉的是"不拿空盖好数据"的判据：**有正文但读不出**
+            // 与"文件缺失/为空"必须分得开——老配置本来就没有 connections.json，那不是坏。
+            const bothBuiltin = '[{"id":"default","name":"Default","connections":[]},'
+                + '{"id":"subscription","name":"Subscription","connections":[]}]';
+
+            // 全缺失：读不到，但没有一份是"坏的"。
+            const missing = new ConfigModel(makeIdSequence());
+            missing.ingestRecords(undefined, undefined, undefined);
+            expect(missing.lastIngestFlags.unreadableIndex).assertFalse();
+
+            // 缺失与空文本都不算坏：空文件是写一半被清掉的形状，读侧与"没有"同义。
+            const empty = new ConfigModel(makeIdSequence());
+            empty.ingestRecords('', '', '');
+            expect(empty.lastIngestFlags.unreadableIndex).assertFalse();
+
+            // groups.json 有正文但解不开。
+            const brokenGroups = new ConfigModel(makeIdSequence());
+            brokenGroups.ingestRecords('{ oops', undefined, undefined);
+            expect(brokenGroups.lastIngestFlags.unreadableIndex).assertTrue();
+
+            // connections.json 坏、groups.json 好：坏一份也记（守卫要的是"任一份"）。
+            const brokenIndex = new ConfigModel(makeIdSequence());
+            brokenIndex.ingestRecords(groupsTextOf(bothBuiltin), undefined, '{ oops');
+            expect(brokenIndex.lastIngestFlags.unreadableIndex).assertTrue();
+
+            // settings.json 坏不算：它不是索引，吞了也只是回到内置默认值。
+            const brokenSettings = new ConfigModel(makeIdSequence());
+            brokenSettings.ingestRecords(groupsTextOf(bothBuiltin), 'not json', undefined);
+            expect(brokenSettings.lastIngestFlags.unreadableIndex).assertFalse();
+        });
+
         it('indexes_the_two_files_in_the_order_the_disk_writes_them', TestType.FUNCTION, (): void => {
             // 统一入口的写序：connections.json 在前、groups.json 在后；两处调用（建组只动 groups）
             // 也必须带齐两份，漏一处就是"索引与组不同批写"。
