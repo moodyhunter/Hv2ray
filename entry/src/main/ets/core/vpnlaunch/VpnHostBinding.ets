@@ -12,7 +12,9 @@
  *   - 绑定之后 :vpn 降到 min(主进程优先级)+100：主进程持 taskKeeping 长时任务在 200 档 → :vpn 到
  *     300；前台时主进程 0 → :vpn 100。被杀概率大幅下降。
  *   - 副产品：绑定断开回调（onDisconnect）成为":vpn 死了"的推送信号（ArkClash 他仓实测 40–70ms
- *     送达）。本期只落日志，恢复逻辑（期望状态 + 自动补启动）是后续的方案 A/B。
+ *     送达）。onDisconnect 现在**除了落日志还会把内核状态改真**——补发一条 Stopped，让界面在
+ *     :vpn 猝死之后同步翻到"已停止"（见下面 onDisconnect 里的说明）。期望状态 + 自动补启动
+ *     仍然是后续的方案 A/B。
  *
  * 两个别记错的点：
  *   - onConnect/onDisconnect 是**未文档化行为**：VpnExtensionAbility 的类型声明里没有这两个
@@ -24,6 +26,8 @@
  */
 import { common, Want } from '@kit.AbilityKit';
 import { BUNDLE_NAME } from 'BuildProfile';
+import { KernelEventType } from '../../utils/Common';
+import { CommonEventUtils } from '../../utils/CommonEventUtils';
 import Logger from '../../utils/Logging';
 import { VPN_ABILITY_NAME } from './LaunchModel';
 
@@ -66,7 +70,15 @@ export namespace VpnHostBinding {
             },
             onDisconnect: (): void => {
                 // :vpn 进程已经不在了（被杀或主动退出）——这是"死了"的推送信号。
-                // 本期只落日志：界面状态仍会停在陈旧的"已启动"，恢复是方案 A/B 的事。
+                // 补发一条 Stopped 把内核状态改真：:vpn 猝死（memmgr 杀 / 内核 panic）时**没有人**
+                // 发内核事件——SIGKILL 不走 onDestroy、VpnAbility 来不及 publish——状态流上的
+                // GuiKernelStatus 就会停在陈旧的 Started，界面继续显示"已启动"而底下没有进程。
+                // 用 Stopped 而不是 Crashed：Crashed 会触发 Home 的弹窗 + await VpnLauncher.stop()，
+                // 对"应用在后台被系统回收"太重；而且绑定分不清被杀还是 panic，一律 Stopped 最稳妥。
+                // 幂等：正常停止时 VpnAbility 的 release/onDestroy 也发 Stopped，重复发一条无副作用。
+                // 不污染重启路径：onDisconnect 实测 40–420ms 送达，远小于 VpnLauncher 重启的 500ms
+                // 延时，所以新实例的 Starting 一定排在它后面。
+                CommonEventUtils.publishKernelErrorEvent(KernelEventType.Stopped);
                 Logger.Warn(TAG, 'host binding lost: the :vpn process is gone');
                 clearState();
             },
