@@ -318,6 +318,12 @@ export struct GroupEditorDetailForm {
                         }
                     }
                     .width('100%')
+                    // ArkUI 的 Scroll 在子组件小于自身视口时把子组件**居中**显示（真机实测：普通组
+                    // 字段少，表单浮在右栏正中，标题从 y≈976 才开始）。minHeight: '100%' 相对 Scroll
+                    // 视口解析，让内容至少占满视口、消除居中条件，同时不锁死高度——内容超高时
+                    // （订阅组 + 一长串更新消息）仍撑得开、照旧可滚。别改成 .height('100%')，那会把
+                    // 可滚动性一起锁掉。
+                    .constraintSize({ minHeight: '100%' })
                 }
                 .layoutWeight(1)
                 .width('100%')
