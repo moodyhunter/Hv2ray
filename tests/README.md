@@ -33,7 +33,9 @@ python3 tools/devshell.py shell "cat /data/local/tmp/l.json"
 
 已知坑（都实测过）：
 - `aa force-stop -b <bundle>` 在这台 MateBook Pro 上报"未安装"，**位置参数形式** `aa force-stop <bundle>` 才停得掉；
-- 应用自身 `Logger` 的输出可以用 `shell "hilog -x -D 0xABCD"` 取到；
+- 应用自身 `Logger` 的输出可以用 `shell "hilog -x -D 0xABCD"` 取到（快照式）；**要抓一段操作过程的日志**
+  用 `start-collect-log -D 0xABCD` / `stop-collect-log <id>` 那一对子命令（设备侧后台收 → 前台做操作 →
+  停掉并打印；--save 写本地、--tail 截末 N 行；机制见 AGENTS.md §7 末尾）；
 - `hdc shell` 对应用沙箱**能读不能写**（SELinux），验证沙箱文件用 `cat`，不要指望 `touch`；
 - 静态闸门（改 UI 也要过）：`devecocli check lint entry/src/main/ets`（基线 7 Warning / 0 Error）、
   `devecocli build`、`devecocli build --modules entry@ohosTest`、`aa test`（301 条基线全绿）。

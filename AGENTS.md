@@ -143,6 +143,8 @@ python3 tools/devshell.py serve --bg     # 服务端：粘进 DevEco Studio 自�
 python3 tools/devshell.py ping                  # 先看对端 groups 里有没有 7111；没有，下面这些都不用试
 python3 tools/devshell.py device-list           # 还有 id / files / window-list / screenshot / log / status
 python3 tools/devshell.py start                 # aa start；停应用是 stop（aa force-stop）
+python3 tools/devshell.py start-collect-log -D 0xABCD   # 设备侧后台起一路 hilog 采集，返回 id；过滤器 -D/-T/-t/-L/-P/-e/--raw，不带过滤即全量
+python3 tools/devshell.py stop-collect-log <id> # 停采集并打印日志；--save 写本地文件、--tail 截末 N 行、--keep 留设备侧文件
 python3 tools/devshell.py hdc shell "ls -l <设备路径>"     # 自动插 -t <serial>；--no-target 裸跑
 python3 tools/devshell.py shell "ps -ef | grep hv2ray"     # 只包一层引号：管道在设备侧才展开
 python3 tools/devshell.py stop-server           # 停代理走这条（`shutdown` 的别名；别用 kill，跨视图停不到）
@@ -185,6 +187,7 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 | `entry/src/ohosTest/ets/testrunner/OpenHarmonyTestRunner.ts` | 设备侧跑用例的 runner（`@ohos.application.testRunner` 实现）：注册 AbilityMonitor，再用 `executeShellCommand('aa start -b <bundle> -a TestAbility -m <module>')` 起 TestAbility。**它是 `.ts` 且不要改名**，理由见 §5 |
 | `entry/src/main/ets/utils/` | `Common.ets`：`KernelEventType`、`KernelEvent`（`message: string[]`，就是 `splitKernelFault` 出来的那份）、`Stat`（native stats payload 的第二份定义，§0.2 ⑥）、`Constants`（两个进程内事件名）、`Utils.isUnsignedDecimal`（有调用点：Home 与 Settings 的端口/数值校验）、`Utils.base64Decode`（**没有调用点**，真正在用的是 sharelink 的 `ArkTsBase64Codec`，别改一个当两个）——带 `@kit.ArkTS`，所以不进纯层。`Logging.ets`：`Logger.Info/Warn/Error` + 组件级 TAG。`CommonEventUtils.ets`：进程内事件总线（内核状态、统计速率） |
 | `entry/src/main/cpp/`、`3rdparty/module_filter_list/`、`docs/`、`tools/`、`reference/` | 前者是 `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物，见 §0.1）、`types/libnative/`；后者是 vendored 本地 HAR 模块（**tracked**，27 个文件），不要顺手做全仓库风格改造。`docs/`、`tools/` 与 `reference/`（Qv2ray 源码，只当对照物读，本仓不构建它）**都未跟踪/gitignored**（`git status` 回 `?? docs/`、`?? tools/`，`reference/` 在根 `.gitignore` 里），新克隆没有——不要把里面的内容或那两个脚本当成共同前提；`tools/` 的用法在 §2 |
+| `tests/` | **真机 / UI 层的手工测试用例**（tracked，结构化 Markdown，规矩见其 `README.md`）：ohosTest 覆盖不到的那一层——`pages/` 的界面行为、Navigation 主从导航、真机落盘的可见性与布局锚点。每个新增功能都要有测试用例支撑（§5 最后一条），UI 那半就落在这里；每条用例带编号、步骤、预期、**自动化状态**（指向钉住它背后判定的 ohosTest 用例名）与**最近执行**记录 |
 
 ## 4. 关键流程（改之前先顺着走一遍）
 
@@ -315,6 +318,15 @@ settings.json 有三个写入者（`saveWireGuardSettings` / `saveStartupSetting
   而它被 `module.json5` 的 `label: "$string:EntryAbility_label"` 引用；补不补、label 该不该本地化是单独一件事。
 - 深拷贝只能用 JSON 往返（SDK 里没有 `structuredClone`），因此 `bad-deep-clone-check` 在 `Generation.ets` 里是已知且刻意保留
   的。C++ 保持 C++20、`-Wall -Wextra -pedantic`，遵守 `.clang-tidy` 里那几条 check；NAPI 参数取用走 `NapiUtils.hpp` 的 helper。
+- **每个新增的功能都需要有测试用例支撑**，落点按它所在的层定，缺哪层补哪层：
+  ① 纯层的决策与记录格式 → `entry/src/ohosTest/ets/test/` 对应的 `.test.ets` 加用例（新文件要在 `List.test.ets` 注册，
+  否则不执行，§2）；② 落盘行为 → 沙箱层那几个用例文件（`ConfigManager` / `BackupStore` / `GeoStore` 的
+  `setXXXForTest` 规程）；③ 界面与真机交互（`pages/` 不进用例）→ `tests/` 下的手工用例（编号 / 步骤 / 预期 /
+  自动化状态 / 最近执行，见 `tests/README.md`）。"支撑"的判据是**这个功能的失败模式至少有一条用例能抓到**——
+  能在纯层钉住的判定不许一条都没有；界面动作本身没有自动化不算缺口，但它背后的判定要能在 ①② 里找到落点。
+  已知的零覆盖反例登记在 §8（如 `Home.autoConnectOnStartup` 整段）——**改到那种代码时先补用例再改**，
+  不要让登记项越来越多。改动既有功能时同理：行为变了就同步改用例，用例红了先想是代码错了还是行为
+  真的变了，别顺手把断言改绿。
 
 ## 6. 硬约束
 
@@ -329,6 +341,9 @@ settings.json 有三个写入者（`saveWireGuardSettings` / `saveStartupSetting
   机器相关文件保持 gitignored。
 
 ## 7. 验证（按改动面选最小的一层）
+
+本节只讲**既有改动**的闸门怎么选。**新增功能**另有一条用例要求（每个功能都要有测试用例支撑，落点按层定）：
+§5 最后一条；下面第 3 条的 ohosTest 与 `tests/` 的手工用例就是它的两个执行入口。
 
 1. ArkTS：`devecocli check lint <改动的目录>` → `devecocli build`（编译期能抓到类型与资源引用问题）。先照 §2 那几条核对：给成
    `entry/src/ohosTest` 时**什么都没跑**；一次只接一个路径；`Files checked` 不是"扫过了"的证据。那四个留 `.ts` 的文件不受
@@ -367,7 +382,14 @@ settings.json 有三个写入者（`saveWireGuardSettings` / `saveStartupSetting
    自动把 VPN 带回来，得起完自己点一次启动。`devecocli run` 会重装（`--uninstall` 是先卸载再装）；**`hdc install -r`
    这种覆盖安装不带走 `<filesDir>/config-debug/` 那份用户配置**（实测：重装后 `connections.json` / `groups.json` 还在、
    只是被冷启动的 load→save 重写了一遍时间戳），`--uninstall` 那条仍未实测。日志过滤回空**不等于没有崩溃**：
-   不带过滤并给 `--from` 时系统日志是有的，而应用自身 `Logger` 的输出未取到（`hilog -T <tag>` 也取不到）。
+   不带过滤并给 `--from` 时系统日志是有的。应用自身 `Logger` 的输出**取得到**，走 domain 而不是 tag：
+   `hilog -x -D 0xABCD`（`hilog -T <tag>` 取不到，那是早先误判成"取不到"的原因）。它是**快照式**的——拉完即退、
+   缓冲区滚动，静置久了再拉可能是空的。要拿**一段操作过程**的日志，`tools/devshell.py` 有一对子命令做
+   "后台收、前台做、关掉再收"：`start-collect-log -D 0xABCD`（设备侧 nohup 落盘、返回 id；过滤器
+   -D/-T/-t/-L/-P/-e，不带过滤就是全量系统日志，`AceNavigation` 之类的框架标签同理可收）→ 前台做要观察的
+   操作 → `stop-collect-log <id>`（打印采到的日志，--save 写本地、--tail 截末 N 行、--keep 留设备侧文件）。
+   底层就是 `nohup hilog ... > /data/local/tmp/....log 2>&1 &` 加一个 pid 文件——多路采集并存时
+   `pidof hilog` 分不出哪路是哪路，所以停要用 pid 文件；要手工做也可以，已实测可行。
    设备侧还有一条会绊人的：**`hdc shell` 能读不能写应用沙箱**（SELinux `u:r:sh:s0`，对 `<filesDir>` 连 `touch` / `mkdir`
    都是 Permission denied，尽管目录是 `drwxrwxrwx`），所以"把某个文件挪走再验冷启动"这类事只能靠应用自己或 `bm clean`。
 
