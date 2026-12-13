@@ -1,18 +1,16 @@
 import { KernelEvent, KernelEventType, Utils } from '../utils/Common';
 import { CommonEventUtils } from '../utils/CommonEventUtils';
 import { GlobalKernelStatus, kernelStatusColor, kernelStatusLabel, textOfResource } from './PageCommon';
-import { ConfigManager, ConfigChangeListener } from '../core/config/ConfigManager';
+import { ConfigChangeListener, ConfigManager } from '../core/config/ConfigManager';
 import { StreamObject } from '../core/config/Config';
 import { JsonObject } from '../core/config/ConfigDefs';
 import { HomeConnectionDetail } from './components/HomeDetail';
 import { HomeConnectionListItem } from './components/HomeListRow';
 import { HomeEditDraft, HomeEditSheetForm } from './components/HomeEditSheet';
-import { HomeGroupsPage } from './components/HomeGroupsPage';
 import {
     GROUP_HEADER_HEIGHT,
     GROUP_ITEM_SPACING,
     GROUP_SECTION_SPACING,
-    HOME_MENU_OPTIONS,
     HomeConnectionRow,
     HomeGroupOption,
     HomeGroupRow
@@ -27,7 +25,6 @@ import {
 import { StartupSettings } from '../core/config/StartupSettings';
 import { Connection } from '../core/config/Connection';
 import Logger from '../utils/Logging';
-import { SymbolGlyphModifier } from '@kit.ArkUI';
 
 const TAG = "Hv2ray-HomePage"
 
@@ -39,11 +36,6 @@ const TAG = "Hv2ray-HomePage"
  * 它同时决定双栏的触发门槛：调这个值要一并确认门槛仍在目标设备的窗口宽度之内。
  */
 const DETAIL_ROUTE = 'homeConnectionDetail';
-/**
- * 分组管理页的路由。它与详情页同级：都在这个 Navigation 的下一层，返回回到连接列表。
- * 两个路由都必须在这里定义——navDestination 的回调按名字分发，散在两处就会有一个进不去。
- */
-const GROUPS_ROUTE = 'homeGroups';
 const NAV_BAR_WIDTH = 400;
 const NAV_BAR_MIN_WIDTH = 240;
 const NAV_BAR_MAX_WIDTH = 520;
@@ -53,11 +45,6 @@ const MAX_PORT = 65535;
 
 interface HomeDetailParam {
     connectionIdValue: string;
-}
-
-/** 组管理页的参数：createNew = 打开就直接进"新建分组"的表单（加号按钮），否则只是管理。 */
-interface HomeGroupsParam {
-    createNew: boolean;
 }
 
 /**
@@ -77,12 +64,42 @@ let autoConnectRunning = false;
 let autoConnectDone = false;
 
 /**
+ * 左列表的组头：组名 + 成员数。组的增删改查都在"配置"页的组编辑器
+ * （pages/Configurations.ets）里做，这里只展示，不挂任何入口。
+ */
+@ComponentV2
+struct HomeGroupHeader {
+    @Require @Param row: HomeGroupRow;
+
+    build() {
+        Row({ space: 8 }) {
+            Text(this.row.name)
+                .fontSize(16)
+                .fontWeight(FontWeight.Bold)
+                .fontColor($r('sys.color.font_primary'))
+                .maxLines(1)
+                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                .wordBreak(WordBreak.BREAK_ALL)
+                .layoutWeight(1)
+            Text(`${this.row.connections.length}`)
+                .fontSize(12)
+                .fontColor($r('sys.color.font_tertiary'))
+        }
+        // 分组用的是 ListItemGroupStyle.NONE，没有系统内边距，组头的左右间距自己给。
+        .padding({ left: 8, right: 8 })
+        .width('100%')
+        .height(GROUP_HEADER_HEIGHT)
+    }
+}
+
+/**
  * 左列（分组 + 连接）与导航壳。其余几块在 pages/components/ 下：
  * - 一行连接怎么画：components/HomeListRow.ets
  * - 详情区（状态、流量、启停）：components/HomeDetail.ets
  * - 编辑半模态的表单：components/HomeEditSheet.ets
  * - 派生视图类型、行尺寸、行菜单参数：components/HomeCommon.ets
- * 这里留下的是：数据到派生视图的推导、增删改与校验、导航与分栏。
+ * 组的增删改查不在这里：那部分在"配置"页的组编辑器（pages/Configurations.ets）。
+ * 这里留下的是：数据到派生视图的推导、连接的增删改与校验、导航与分栏。
  * 起停内核不在这里，也不在 components/：入口调的是 core/vpnlaunch/VpnLauncher.ets。
  */
 @ComponentV2
@@ -446,29 +463,6 @@ export struct Home {
     }
 
     /**
-     * 打开分组管理页。总是 push（不用 replacePath）：详情页可能就在栈里，用户要从组页
-     * 返回到原来的位置，而不是把详情换掉。双栏下它占内容列，返回回到详情。
-     */
-    private showGroups(createNew: boolean): void {
-        const param: HomeGroupsParam = { createNew: createNew };
-        this.pathStack.pushPath({ name: GROUPS_ROUTE, param: param });
-    }
-
-    @Builder
-    homeActions() {
-        Menu() {
-            MenuItem({
-                content: $r('app.string.menu_group_manage'),
-                symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.square_grid_2x2'))
-                    .fontColor([$r('sys.color.icon_primary')])
-            })
-                .onClick((): void => {
-                    this.showGroups(false);
-                })
-        }
-    }
-
-    /**
      * 双栏模式下内容区默认为空，这里补上详情页，保证宽屏（平板 / 2in1）上
      * 状态、流量、启停按钮与适配前一样始终可见。
      */
@@ -480,7 +474,8 @@ export struct Home {
     }
 
     private textOf(name: Resource): string {
-        // 实现挪到 components/HomeCommon.ets 的 textOfResource：分组管理页也要同一份（吞异常的方式必须一致）。
+        // 实现挪到 PageCommon.ets 的 textOfResource：组编辑器（pages/Configurations.ets）那一族
+        // 也要同一份（吞异常的方式必须一致）。
         return textOfResource(TAG, this.getUIContext(), name);
     }
 
@@ -668,19 +663,6 @@ export struct Home {
                 },
             })
         }
-        if (name === GROUPS_ROUTE) {
-            HomeGroupsPage({ createNew: this.groupsParamWantsNew(param) })
-        }
-    }
-
-    /**
-     * 组页参数里的 createNew。系统会把 param 原样递过来，可能是 undefined（别的入口 pushPath
-     * 没带参数），所以按 Record 取字段再 typeof 判定——不在 @Builder 里声明局部变量。
-     */
-    private groupsParamWantsNew(param: Object): boolean {
-        const fields = param as Record<string, Object | undefined>;
-        const wants = fields['createNew'];
-        return typeof wants === 'boolean' && wants;
     }
 
     @Builder
@@ -699,32 +681,11 @@ export struct Home {
 
     @Builder
     groupHeader(groupRow: HomeGroupRow) {
-        Row({ space: 8 }) {
-            Text(groupRow.name)
-                .fontSize(16)
-                .fontWeight(FontWeight.Bold)
-                .fontColor($r('sys.color.font_primary'))
-                .maxLines(1)
-                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                .wordBreak(WordBreak.BREAK_ALL)
-                .layoutWeight(1)
-            Text(`${groupRow.connections.length}`)
-                .fontSize(12)
-                .fontColor($r('sys.color.font_tertiary'))
-            // 组的增删改查不在这里做：组管理页是唯一入口。菜单挂在图标上（触屏有入口），
-            // 整个组头不加点击——列表滚动时长按组头很容易误触发跳转。
-            SymbolGlyph($r('sys.symbol.ellipsis_circle'))
-                .fontSize(18)
-                .fontColor([$r('sys.color.icon_secondary')])
-                .width(32)
-                .height(32)
-                .accessibilityText($r('app.string.menu_group_manage'))
-                .bindMenu(this.homeActions, HOME_MENU_OPTIONS)
-        }
-        // 分组用的是 ListItemGroupStyle.NONE，没有系统内边距，组头的左右间距自己给。
-        .padding({ left: 8, right: 8 })
-        .width('100%')
-        .height(GROUP_HEADER_HEIGHT)
+        // ListItemGroup 的 header 收的是 CustomBuilder，这里用一层零参 @Builder 包住组件，
+        // 让 @Param row 以组件参数的形式进到组头（组头的 @Trace 读取才能驱动更新）。
+        HomeGroupHeader({
+            row: groupRow,
+        })
     }
 
     @Builder
@@ -737,26 +698,6 @@ export struct Home {
             onCancel: (): void => {
                 this.isEditSheetShown = false;
             },
-        })
-    }
-
-    /**
-     * 这个加号按钮原先没有接任何动作（界面上一直是个空壳）。现在它是"新建分组"的入口：
-     * 新建连接还没有表单可走（连接的来源是导入/订阅），所以先给组这一层。
-     */
-    @Builder
-    addSomethingButton() {
-        Button({ type: ButtonType.Circle }) {
-            SymbolGlyph($r('sys.symbol.plus'))
-                .fontColor([$r('sys.color.font_on_primary')])
-                .fontSize(24)
-        }
-        .backgroundColor($r('sys.color.brand'))
-        .width(48)
-        .height(48)
-        .accessibilityText($r('app.string.btn_new_group'))
-        .onClick((): void => {
-            this.showGroups(true);
         })
     }
 
@@ -821,14 +762,6 @@ export struct Home {
                 }
                 .sticky(StickyStyle.Header)
                 .layoutWeight(1)
-
-                Row() {
-                    this.addSomethingButton();
-                }
-                .hitTestBehavior(HitTestMode.Transparent)
-                .justifyContent(FlexAlign.Center)
-                .width('100%')
-                .position({ bottom: '20vp' })
             }
             .backgroundColor($r('sys.color.background_secondary'))
             .padding(8)

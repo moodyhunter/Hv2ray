@@ -29,7 +29,8 @@ import {
     ConfigManager,
     IGroupCreateResult
 } from '../../../main/ets/core/config/ConfigManager';
-import { DEFAULT_GROUP_ID, IGroup, IImportedConnection, SUBSCRIPTION_GROUP_ID } from '../../../main/ets/core/config/ConfigRecords';
+import { DEFAULT_GROUP_ID, IGroup, IImportedConnection, SUBSCRIPTION_GROUP_ID,
+    SubscriptionType } from '../../../main/ets/core/config/ConfigRecords';
 import { StartupSettings } from '../../../main/ets/core/config/StartupSettings';
 import { WireGuardSettings } from '../../../main/ets/core/config/WgSettings';
 import { AutoConnectPolicy, LaunchMode, StartupModePreference } from '../../../main/ets/core/vpnlaunch/LaunchModel';
@@ -695,6 +696,25 @@ export default function configManagerTest() {
                 if (stamped !== undefined) {
                     expect(stamped.subscription.updatedAt > 0).assertTrue();
                     expect((await readConfigText(GROUPS_FILE)).includes('"updatedAt": ')).assertTrue();
+                }
+                done();
+            });
+
+        it('keeps_the_subscription_type_on_disk_and_reads_it_back', TestType.FUNCTION,
+            async (done: Function): Promise<void> => {
+                // type 是订阅槽里持久的一个字段："写进去的读回来还在"只有磁盘这一层钉得住。
+                // 本文件里只传两个实参的既有调用（imports_once 那条）钉的是另一半：默认参数下仍编译。
+                const groupA = await ConfigManager.createGroup(GROUP_A);
+                expect(await ConfigManager.setGroupSubscription(groupA.id, 'https://example.test/sub',
+                    SubscriptionType.Plain)).assertTrue();
+                expect((await readConfigText(GROUPS_FILE)).includes('"type": "plain"')).assertTrue();
+
+                // 冷启动那条路（reload 会重新读盘）读回来必须还是同一个值——不是靠内存，是靠磁盘。
+                await ConfigManager.reloadConfigurations();
+                const stamped = groupById(groupA.id);
+                expect(stamped !== undefined).assertTrue();
+                if (stamped !== undefined) {
+                    expect(stamped.subscription.type).assertEqual(SubscriptionType.Plain);
                 }
                 done();
             });

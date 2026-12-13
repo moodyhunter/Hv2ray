@@ -15,11 +15,16 @@ export class HomeEditDraft {
     @Trace groupOptions: HomeGroupOption[] = [];
 }
 
+/** 半模态表单里的"标签 + 输入框"字段。导出给 GroupEditorDetail.ets（组编辑器）共用，避免两份重复。 */
 @ComponentV2
-struct HomeEditField {
+export struct HomeEditField {
     @Require @Param fieldLabel: Resource;
     @Require @Param fieldValue: string;
     @Param numericInput: boolean = false;
+    /** 占位文案；不传就没有占位（组编辑器的订阅地址一栏传 sub_address_hint）。 */
+    @Param fieldPlaceholder: ResourceStr | undefined = undefined;
+    /** 忙时由调用方传 false 禁掉输入（组编辑器：保存/更新订阅在途时不许改表单）。默认不禁。 */
+    @Param fieldEnabled: boolean = true;
     @Event onFieldValue: (value: string) => void = (value: string): void => {
     };
 
@@ -28,8 +33,9 @@ struct HomeEditField {
             Text(this.fieldLabel)
                 .fontSize(13)
                 .fontColor($r('sys.color.font_secondary'))
-            TextInput({ text: this.fieldValue })
+            TextInput({ placeholder: this.fieldPlaceholder, text: this.fieldValue })
                 .type(this.numericInput ? InputType.Number : InputType.Normal)
+                .enabled(this.fieldEnabled)
                 .width('100%')
                 .onChange((value: string): void => {
                     this.onFieldValue(value);

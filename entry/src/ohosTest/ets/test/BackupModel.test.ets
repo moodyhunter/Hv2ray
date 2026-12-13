@@ -35,6 +35,7 @@ import {
     SETTINGS_FILE,
     suggestBackupFileName
 } from '../../../main/ets/core/backup/BackupModel';
+import { SubscriptionType } from '../../../main/ets/core/config/ConfigRecords';
 
 /**
  * settings.json 的正文，用**新形状**：`{ wireguard: {...}, startup: {...} }` 两段。
@@ -490,6 +491,30 @@ export default function backupModelTest() {
             const files = renderBackupConfigFiles(snapshot);
             const groupsFile = files.find((file): boolean => file.path === GROUPS_FILE);
             expect(groupsFile?.content.includes('"address": "https://example.test/sub"')).assertTrue();
+        });
+
+        it('keeps_a_non_default_subscription_type_through_snapshot_and_render', TestType.FUNCTION, (): void => {
+            // type 随共享的 readGroupSubscription 一起搬运——这条钉的是"备份侧不需要为它单开一条路"：
+            // 快照解析、信封编解码、再摊回配置文件，三个环节都必须原样带着它。
+            // 加字段不升 BACKUP_FORMAT_VERSION（README §3.1），所以这条往返必须不依赖任何版本判定。
+            const snapshot = parseSnapshotParts(JSON.parse(groupsFileContent(
+                '[{"id":"sub","name":"Sub","connections":[],"subscription":'
+                + '{"address":"https://example.test/sub","updatedAt":1700000000000,"type":"plain"}}]', '[]')) as object,
+                undefined, []);
+            const subscription = snapshot.groups[0].subscription;
+            expect(subscription !== undefined).assertTrue();
+            expect(subscription?.type).assertEqual(SubscriptionType.Plain);
+
+            // 信封编解码也要原样带着：备份文件是从信封解出来的，不是从 parseSnapshotParts 的返回值。
+            const decoded = decodeBackupEnvelope(encodeBackupEnvelope(envelopeOf(snapshot)));
+            expect(decoded.issues.length).assertEqual(0);
+            expect(decoded.envelope?.snapshot.groups[0].subscription?.type)
+                .assertEqual(SubscriptionType.Plain);
+
+            // 再摊回配置文件，字段还在：备份的两侧走的是同一条路。
+            const files = renderBackupConfigFiles(snapshot);
+            const groupsFile = files.find((file): boolean => file.path === GROUPS_FILE);
+            expect(groupsFile?.content.includes('"type": "plain"')).assertTrue();
         });
 
         it('drops_a_half_written_group_subscription', TestType.FUNCTION, (): void => {

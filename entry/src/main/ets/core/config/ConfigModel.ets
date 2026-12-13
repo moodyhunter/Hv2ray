@@ -42,7 +42,8 @@ import { connectionConfigPath, CONNECTIONS_INDEX_FILE, GROUPS_FILE, IBackupFileE
 import { ConfigRoot } from './Config';
 import { JsonObject } from './ConfigDefs';
 import { IGroup, IGroupSubscription, IImportedConnection, IImportSummary,
-    DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID, emptyGroupSubscription, readGroupSubscription } from './ConfigRecords';
+    DEFAULT_GROUP_ID, SUBSCRIPTION_GROUP_ID, emptyGroupSubscription, readGroupSubscription,
+    SubscriptionType } from './ConfigRecords';
 import { Connection } from './Connection';
 import { IConnectionTag, IDerivedTagSource, isDerivedTagType, manualTagsOf, mergeTags, normalizeTags,
     TAG_TYPE_ADDRESS_FAMILY, TAG_TYPE_PROTOCOL, TAG_VALUE_DOMAIN } from './ConnectionTags';
@@ -858,12 +859,16 @@ export class ConfigModel {
     }
 
     /**
-     * 设订阅地址。空串表示取消订阅——把整个订阅槽清掉（连 updatedAt 一起），因为
-     * "有地址但没有上次时间"和"没有地址但有上次时间"都是没有意义的中间态。
+     * 设订阅地址与订阅类型。空串表示取消订阅——把整个订阅槽清掉（连 updatedAt 与 type 一起归默认），
+     * 因为"有地址但没有上次时间"和"没有地址但有上次时间"都是没有意义的中间态。
      * 地址只 trim，不做 URL 规范化：规范化会让存进去的和用户看到的不一样，而抓不抓得通
      * 是抓取那一层用 reason 说明的事（docs/qv2ray-group-subscription.md 里 Qv2ray 也是原样存）。
+     *
+     * type 默认 Auto，与改字段之前的调用方兼容；**"只改类型"也是合法的一次改动**：
+     * 地址不变时 updatedAt 照旧保留，但写计划照常产生——类型真的变了，groups.json 就得重写。
      */
-    public planSetGroupSubscription(groupId: string, address: string): IOperationPlan {
+    public planSetGroupSubscription(groupId: string, address: string,
+        type: SubscriptionType = SubscriptionType.Auto): IOperationPlan {
         const group = this.groups.get(groupId);
         if (group === undefined) {
             Logger.Error(TAG, `cannot set a subscription on unknown group ${groupId}`);
@@ -874,10 +879,12 @@ export class ConfigModel {
             group.subscription = emptyGroupSubscription();
         } else {
             // 地址没变就别把上次的时间抹成"从没更新过"；换了地址就是另一份订阅，时间归零。
+            // type 不参与这个判断：它总是按传入值存，哪怕地址一个字没动。
             const sameAddress = group.subscription.address === trimmed;
             const next: IGroupSubscription = {
                 address: trimmed,
-                updatedAt: sameAddress ? group.subscription.updatedAt : 0
+                updatedAt: sameAddress ? group.subscription.updatedAt : 0,
+                type: type
             };
             group.subscription = next;
         }

@@ -1,5 +1,5 @@
 /**
- * Home 这一族页面（Home / HomeListRow / HomeDetail / HomeEditSheet / HomeGroupsPage）共用的东西：
+ * Home 这一族页面（Home / HomeListRow / HomeDetail / HomeEditSheet）共用的东西：
  * 列表的派生视图类型、行与分组的尺寸、行菜单参数。
  * 不给其它页面用；其它页面的共用件在 PageCommon.ets（取文案、格式化时间）。
  * 起停内核不在这里：装配与副作用都在 core/vpnlaunch/ 下。
@@ -12,8 +12,6 @@ import { Connection } from '../../core/config/Connection';
  */
 export const ROW_HEIGHT = 48;
 export const GROUP_HEADER_HEIGHT = 40;
-/** 分组管理页的一行有两行文字（组名 + 订阅/更新时间），比连接行高。 */
-export const GROUP_ROW_HEIGHT = 64;
 
 /** 卡片间距：组内 4vp，组之间 6vp。分组不再用 CARD 样式，所以这两个值就是全部的间隔 */
 export const GROUP_ITEM_SPACING = 4;
@@ -98,30 +96,5 @@ export class HomeGroupRow {
 export interface HomeGroupOption {
     id: string;
     name: string;
-}
-
-/**
- * 分组管理页（HomeGroupsPage）的一行。和 HomeGroupRow 分开是有意的：那一行要的是连接实例，
- * 这一行要的是组的元信息（成员数、订阅地址、上次更新时间），两者更新的东西不一样。
- *
- * 同样必须是 @ObservedV2 + @Trace：Repeat 只按 .key() 判断数据项有没有变，组 id 在改名、
- * 改订阅前后都是同一个值，键值不变内容变了就不会刷新（见上面的说明）。页面按 id 复用实例，
- * 内容写进这些 @Trace 属性。
- */
-@ObservedV2
-export class HomeGroupManageRow {
-    readonly id: string;
-    /** 内置组（default / subscription）不给删，界面上先把那一项藏掉。 */
-    @Trace seeded: boolean = false;
-    @Trace name: string = '';
-    @Trace memberCount: string = '';
-    /** 空串 = 这个组不是订阅组。 */
-    @Trace subscriptionAddress: string = '';
-    /** 已经拼好的"上次更新于 …"或"从未更新"；空串 = 不是订阅组，界面上不显示这一行。 */
-    @Trace updatedText: string = '';
-
-    constructor(id: string) {
-        this.id = id;
-    }
 }
 

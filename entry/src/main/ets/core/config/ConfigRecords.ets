@@ -18,12 +18,27 @@
 
 import type { ConfigRoot } from './Config';
 
+/**
+ * 订阅正文的解码方式。枚举值**就是磁盘上的小写串**（groups.json 里 `subscription.type` 的取值），
+ * 所以不需要 StartupSettings.ets 那种"枚举 ↔ 磁盘串"的第二张映射表——枚举本身即磁盘值，
+ * 读写共用一份，改串就是改磁盘格式。
+ * Auto 走启发式（含 "://" 按明文、否则先 base64），也是缺值与认不出时的默认——与
+ * settings.json 那支"认不出的枚举退回默认"同一个 philosophy：人手改坏的值不该让整份订阅失效。
+ */
+export enum SubscriptionType {
+    Auto = 'auto',
+    Base64 = 'base64',
+    Plain = 'plain'
+}
+
 /** 组上的订阅信息。没有独立文件，只内联在 groups.json 的组记录里。 */
 export interface IGroupSubscription {
     /** 订阅正文的地址；空串 = 这个组不是订阅组。 */
     address: string;
     /** 上次成功导入这份订阅的时间（epoch 毫秒）；0 = 从未。本期不做自动刷新，所以只有界面在读它。 */
     updatedAt: number;
+    /** 正文按哪种方式解码；Auto = 按内容猜。缺值与认不出的值一律是 Auto（见 readGroupSubscription）。 */
+    type: SubscriptionType;
 }
 
 /** 兜底组的固定 id：配置里没有它们时 ConfigModel.seedDefaultGroups 会补上，界面不给删。 */
@@ -31,7 +46,7 @@ export const DEFAULT_GROUP_ID = 'default';
 export const SUBSCRIPTION_GROUP_ID = 'subscription';
 
 export function emptyGroupSubscription(): IGroupSubscription {
-    return { address: '', updatedAt: 0 };
+    return { address: '', updatedAt: 0, type: SubscriptionType.Auto };
 }
 
 /**
@@ -39,7 +54,9 @@ export function emptyGroupSubscription(): IGroupSubscription {
  *
  * 配置读盘（ConfigModel.normalizeGroupSubscription）和备份快照（BackupModel.parseSnapshotParts）
  * 都要做这件事，规则必须同源——两处各写一遍就是"快照里带着、读回来没了"的入口。
- * 判定只看 address：非空字符串才算订阅组。updatedAt 不参与判定，取不出正数就当 0（从没更新过）。
+ * 判定只看 address：非空字符串才算订阅组。updatedAt 不参与判定，取不出正数就当 0（从没更新过）；
+ * type 同理——缺失、不是字符串、认不出的值一律退回 Auto（与 settings.json 那支的枚举读法同一个
+ * philosophy：人手改坏的枚举退回默认，而不是让整份订阅读不出来）。
  * 写法照 BackupModel 的 asField：动态字段先 typeof 再转型，不让 undefined 往下传。
  */
 export function readGroupSubscription(raw: object): IGroupSubscription | undefined {
@@ -57,10 +74,29 @@ export function readGroupSubscription(raw: object): IGroupSubscription | undefin
         return undefined;
     }
     const updatedAt = subFields['updatedAt'];
+    const type = subscriptionTypeOf(subFields['type']);
     return {
         address: address.trim(),
-        updatedAt: (typeof updatedAt === 'number' && updatedAt > 0) ? updatedAt : 0
+        updatedAt: (typeof updatedAt === 'number' && updatedAt > 0) ? updatedAt : 0,
+        type: type
     };
+}
+
+/**
+ * 磁盘串 → 枚举。枚举值即磁盘值，这里只做"认不认"：只认这两个显式取值，
+ * 其余（缺失、不是字符串、认不出的串）一律回 Auto——不抛、也不把坏值往下传。
+ */
+function subscriptionTypeOf(raw: Object | undefined): SubscriptionType {
+    if (typeof raw !== 'string') {
+        return SubscriptionType.Auto;
+    }
+    if (raw === SubscriptionType.Base64) {
+        return SubscriptionType.Base64;
+    }
+    if (raw === SubscriptionType.Plain) {
+        return SubscriptionType.Plain;
+    }
+    return SubscriptionType.Auto;
 }
 
 export interface IGroup {

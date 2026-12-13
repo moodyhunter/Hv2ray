@@ -10,12 +10,14 @@
  * 这里也不写日志——跳过了哪一行、为什么跳，全部进 notes 交回调用方（Generation.ets 的先例）。
  *
  * 对照 Qv2ray（docs/qv2ray-group-subscription.md §5、§6）：它把解码器做成注册表里的字符串键
- * （sip008 / simple_base64），本层只有它那两种内置能力里的"逐行链接"这一种；没有 SIP008，
- * 因为本期没有"订阅类型"这个字段可存——没有多种解码器就不要留一个没人读的枚举。
+ * （sip008 / simple_base64），本层只有它那两种内置能力里的"逐行链接"这一种；没有 SIP008。
+ * "订阅类型"这个字段现在有了：存在组的订阅槽里（ConfigRecords.SubscriptionType，磁盘上就是
+ * groups.json 里 `subscription.type` 的小写串），本层按它决定解码方式——Auto 是原来的启发式，
+ * Plain / Base64 是调用方（或用户）明确要求的强制解码。
  */
 
 import { ConfigRoot, Outbound } from '../config/Config';
-import { IImportedConnection } from '../config/ConfigRecords';
+import { IImportedConnection, SubscriptionType } from '../config/ConfigRecords';
 import { IBase64Codec, IShareLinkDecodeResult } from '../sharelink/ShareLinkIO';
 
 /** 正文按哪种形状解开的。界面要说清楚：把明文列表当 base64 贴进来是常见错误。 */
@@ -61,8 +63,12 @@ export function connectionRecordOf(outbound: Outbound): ConfigRoot {
 /** 一条分享链接怎么解，由调用方给（界面上是 sharelink 的 decodeShareLink）。 */
 export type ShareLinkLineDecoder = (link: string) => IShareLinkDecodeResult;
 
+/**
+ * type 来自组的订阅槽（ConfigRecords.SubscriptionType），默认 Auto 与没有这个字段之前的行为一致。
+ * Plain / Base64 是强制：用户明确说过这份订阅是什么形状，就不再让启发式替他决定。
+ */
 export function parseSubscriptionBody(body: string, codec: IBase64Codec,
-    decodeLine: ShareLinkLineDecoder): ISubscriptionParseResult {
+    decodeLine: ShareLinkLineDecoder, type: SubscriptionType = SubscriptionType.Auto): ISubscriptionParseResult {
     const result: ISubscriptionParseResult = {
         entries: [],
         groups: new Map<string, IImportedConnection[]>(),
@@ -80,8 +86,11 @@ export function parseSubscriptionBody(body: string, codec: IBase64Codec,
 
     // 对照 Qv2ray 的 SimpleBase64Decoder：正文里已经有 "://" 就按明文逐行拆，否则先做 base64
     // （含 base64url 与缺 padding，由 codec 的实现负责）。无条件解码会把明文列表解成乱码。
+    // 这条启发式只在 Auto 下生效；强制类型时即使"看起来"是另一种形状也照用户说的解。
     let content = text;
-    if (text.indexOf('://') < 0) {
+    if (type === SubscriptionType.Plain) {
+        result.format = SubscriptionBodyFormat.PlainLines;
+    } else if (type === SubscriptionType.Base64 || text.indexOf('://') < 0) {
         const decodedBody = codec.decode(text);
         if (decodedBody === undefined || decodedBody.trim().length === 0) {
             result.notes.push('订阅正文既不含链接样式的内容，也不是可用的 base64');

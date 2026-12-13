@@ -50,7 +50,9 @@ export interface IBackupGroup {
     name: string;
     connections: string[];
     /**
-     * 组上的订阅槽，形状与 ConfigRecords.IGroupSubscription 同一个来源。
+     * 组上的订阅槽，形状与 ConfigRecords.IGroupSubscription 同一个来源（含订阅类型 type——
+     * 它随共享的 readGroupSubscription 一起搬运，备份层不需要为它单开一条路，
+     * BACKUP_FORMAT_VERSION 也不因此升：加字段不升版本，见 README §3.1）。
      * 这里是可选而 IGroup 里是必填：快照要能装下老备份（根本没有这个字段）和人手改坏的半成品，
      * "读出来一定要完整"这条不变量归 ConfigModel 的读路径保证（normalizeGroupSubscription）。
      * 不在这里把它读出来，还原一次备份就会把用户的订阅地址丢掉——parseSnapshotParts 是重建对象，

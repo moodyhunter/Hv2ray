@@ -12,6 +12,7 @@
 import { describe, expect, it, TestType } from '@ohos/hypium';
 import { endpointKeyOf, identityKeyOf } from '../../../main/ets/core/config/ConfigModel';
 import { ConfigRoot, Outbound } from '../../../main/ets/core/config/Config';
+import { SubscriptionType } from '../../../main/ets/core/config/ConfigRecords';
 import {
     connectionRecordOf,
     ISubscriptionParseResult,
@@ -101,6 +102,11 @@ const COMMENTS_BODY = '# 只有一行注释\r\n// 又是一行';
 
 function parse(body: string): ISubscriptionParseResult {
     return parseSubscriptionBody(body, new StubBase64Codec(), DECODER);
+}
+
+/** 带订阅类型的一次解析：type 走的是 parseSubscriptionBody 的第 4 参（组上订阅槽里存的那个）。 */
+function parseWith(body: string, codec: IBase64Codec, type: SubscriptionType): ISubscriptionParseResult {
+    return parseSubscriptionBody(body, codec, DECODER, type);
 }
 
 function nameOf(entries: ISubscriptionParseResult, index: number): string {
@@ -194,6 +200,40 @@ export default function subscriptionModelTest() {
             expect(unknown.format).assertEqual(SubscriptionBodyFormat.Unknown);
             expect(unknown.lines).assertEqual(0);
             expect(unknown.entries.length).assertEqual(0);
+            expect(unknown.notes.length).assertEqual(1);
+            expect(unknown.notes[0].includes('不是可用的 base64')).assertTrue();
+        });
+
+        it('forces_plain_lines_when_the_subscription_type_says_plain', TestType.FUNCTION, (): void => {
+            // 用户明确说了这份订阅是明文：即使正文一个 "://" 都没有（Auto 会先问 base64），
+            // 也不许问——整份按明文逐行解，format 就是 PlainLines。
+            const codecStub = new RecordingBase64Codec();
+            const parsed = parseWith(BASE64_BODY, codecStub, SubscriptionType.Plain);
+            expect(codecStub.calls).assertEqual(0);
+            expect(parsed.format).assertEqual(SubscriptionBodyFormat.PlainLines);
+            // 整份 BASE64_BODY_TOKEN 就是一行：原样交给行解码器（桩对任意行都认领）
+            expect(parsed.lines).assertEqual(1);
+            expect(parsed.rejected).assertEqual(0);
+            expect(parsed.entries.length).assertEqual(1);
+            expect(nameOf(parsed, 0)).assertEqual(BASE64_BODY);
+        });
+
+        it('forces_base64_even_when_the_body_already_has_links', TestType.FUNCTION, (): void => {
+            // 判据的另一头被强制类型推翻：Auto 见到 "://" 就不再问 codec，但用户说了是 base64
+            // 就先解码——哪怕解出来是一串明文链接（那种源整体 base64 后再套一层是常见排版）。
+            const decodable = new RecordingBase64Codec();
+            const parsed = parseWith(BASE64_BODY, decodable, SubscriptionType.Base64);
+            expect(decodable.calls).assertEqual(1);
+            expect(parsed.format).assertEqual(SubscriptionBodyFormat.Base64);
+            expect(parsed.lines).assertEqual(2);
+            expect(parsed.entries.length).assertEqual(2);
+
+            // 解不出来时给 notes 不抛、也不静默退回明文：正文里明明有 "://" 也一样。
+            const undecodable = new RecordingBase64Codec();
+            const unknown = parseWith('ss://a.example:8388\nvmess://b', undecodable, SubscriptionType.Base64);
+            expect(undecodable.calls).assertEqual(1);
+            expect(unknown.entries.length).assertEqual(0);
+            expect(unknown.lines).assertEqual(0);
             expect(unknown.notes.length).assertEqual(1);
             expect(unknown.notes[0].includes('不是可用的 base64')).assertTrue();
         });

@@ -81,10 +81,6 @@
       "value": "仅 WG"
     },
     {
-      "name": "btn_edit",
-      "value": "编辑"
-    },
-    {
       "name": "btn_save",
       "value": "保存"
     },
@@ -97,36 +93,44 @@
       "value": "未选择"
     },
     {
-      "name": "invalid_option",
-      "value": "无效"
+      "name": "cfg_editor_title",
+      "value": "分组编辑"
     },
     {
-      "name": "cfg_use_proxy",
-      "value": "使用代理"
+      "name": "group_type",
+      "value": "分组类型"
     },
     {
-      "name": "cfg_sub_link_hint",
+      "name": "group_type_plain",
+      "value": "普通组"
+    },
+    {
+      "name": "group_type_subscription",
+      "value": "订阅组"
+    },
+    {
+      "name": "sub_type",
+      "value": "订阅类型"
+    },
+    {
+      "name": "sub_type_auto",
+      "value": "自动检测"
+    },
+    {
+      "name": "sub_type_base64",
+      "value": "Base64"
+    },
+    {
+      "name": "sub_type_plain",
+      "value": "明文"
+    },
+    {
+      "name": "sub_address_hint",
       "value": "订阅链接"
     },
     {
-      "name": "cfg_btn_get",
-      "value": "获取"
-    },
-    {
-      "name": "cfg_sub_content",
-      "value": "订阅内容"
-    },
-    {
-      "name": "cfg_btn_decode",
-      "value": "开始解码"
-    },
-    {
-      "name": "cfg_decoded_content",
-      "value": "解码结果"
-    },
-    {
-      "name": "cfg_messages",
-      "value": "导入提示"
+      "name": "group_subscribed_badge",
+      "value": "订阅"
     },
     {
       "name": "startup_section_title",
@@ -473,24 +477,12 @@
       "value": "备份中没有可还原的配置"
     },
     {
-      "name": "groups_title",
-      "value": "分组管理"
-    },
-    {
-      "name": "menu_group_manage",
-      "value": "管理分组"
-    },
-    {
       "name": "btn_new_group",
       "value": "新建分组"
     },
     {
-      "name": "menu_group_rename",
-      "value": "重命名分组"
-    },
-    {
-      "name": "menu_group_delete",
-      "value": "删除分组"
+      "name": "sheet_group_edit_title",
+      "value": "编辑分组"
     },
     {
       "name": "field_group_name",
@@ -499,14 +491,6 @@
     {
       "name": "field_subscription_address",
       "value": "订阅地址"
-    },
-    {
-      "name": "group_no_subscription",
-      "value": "未设置订阅"
-    },
-    {
-      "name": "group_subscription_label",
-      "value": "订阅地址："
     },
     {
       "name": "group_never_updated",
@@ -555,10 +539,6 @@
     {
       "name": "msg_sub_updated",
       "value": "更新："
-    },
-    {
-      "name": "group_seeded_hint",
-      "value": "内置分组不可删除"
     },
     {
       "name": "err_group_name_taken",

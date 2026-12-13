@@ -85,10 +85,6 @@
       "value": "WG Only"
     },
     {
-      "name": "btn_edit",
-      "value": "Edit"
-    },
-    {
       "name": "btn_save",
       "value": "Save"
     },
@@ -101,36 +97,44 @@
       "value": "None selected"
     },
     {
-      "name": "invalid_option",
-      "value": "invalid"
+      "name": "cfg_editor_title",
+      "value": "Group editor"
     },
     {
-      "name": "cfg_use_proxy",
-      "value": "Use Proxy"
+      "name": "group_type",
+      "value": "Group type"
     },
     {
-      "name": "cfg_sub_link_hint",
+      "name": "group_type_plain",
+      "value": "Plain"
+    },
+    {
+      "name": "group_type_subscription",
+      "value": "Subscription"
+    },
+    {
+      "name": "sub_type",
+      "value": "Subscription type"
+    },
+    {
+      "name": "sub_type_auto",
+      "value": "Auto detect"
+    },
+    {
+      "name": "sub_type_base64",
+      "value": "Base64"
+    },
+    {
+      "name": "sub_type_plain",
+      "value": "Plain text"
+    },
+    {
+      "name": "sub_address_hint",
       "value": "subscription link"
     },
     {
-      "name": "cfg_btn_get",
-      "value": "GET"
-    },
-    {
-      "name": "cfg_sub_content",
-      "value": "Subscription Content"
-    },
-    {
-      "name": "cfg_btn_decode",
-      "value": "Start Decoding"
-    },
-    {
-      "name": "cfg_decoded_content",
-      "value": "Decoded Content"
-    },
-    {
-      "name": "cfg_messages",
-      "value": "Import Notes"
+      "name": "group_subscribed_badge",
+      "value": "Subscription"
     },
     {
       "name": "startup_section_title",
@@ -477,24 +481,12 @@
       "value": "The backup holds no configuration to restore"
     },
     {
-      "name": "groups_title",
-      "value": "Manage Groups"
-    },
-    {
-      "name": "menu_group_manage",
-      "value": "Manage groups"
-    },
-    {
       "name": "btn_new_group",
       "value": "New group"
     },
     {
-      "name": "menu_group_rename",
-      "value": "Rename group"
-    },
-    {
-      "name": "menu_group_delete",
-      "value": "Delete group"
+      "name": "sheet_group_edit_title",
+      "value": "Edit group"
     },
     {
       "name": "field_group_name",
@@ -503,14 +495,6 @@
     {
       "name": "field_subscription_address",
       "value": "Subscription address"
-    },
-    {
-      "name": "group_no_subscription",
-      "value": "No subscription"
-    },
-    {
-      "name": "group_subscription_label",
-      "value": "Subscription: "
     },
     {
       "name": "group_never_updated",
@@ -559,10 +543,6 @@
     {
       "name": "msg_sub_updated",
       "value": "Updated: "
-    },
-    {
-      "name": "group_seeded_hint",
-      "value": "Built-in groups cannot be deleted"
     },
     {
       "name": "err_group_name_taken",

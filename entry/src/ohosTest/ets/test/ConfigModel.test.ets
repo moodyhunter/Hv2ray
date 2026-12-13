@@ -38,7 +38,8 @@ import {
     DEFAULT_GROUP_ID,
     IGroup,
     IImportedConnection,
-    SUBSCRIPTION_GROUP_ID
+    SUBSCRIPTION_GROUP_ID,
+    SubscriptionType
 } from '../../../main/ets/core/config/ConfigRecords';
 import {
     DERIVED_TAG_TYPES,
@@ -1462,6 +1463,58 @@ export default function configModelTest() {
             expect(model.getGroup(created.id)?.subscription.address).assertEqual('');
             expect(model.getGroup(created.id)?.subscription.updatedAt).assertEqual(0);
             expect(model.planSetGroupSubscription('no-such-group', 'x').ok).assertFalse();
+        });
+
+        it('stores_the_subscription_type_and_writes_a_plan_when_only_the_type_changes', TestType.FUNCTION, (): void => {
+            // type 是订阅槽里持久的一个字段：存进去必须真的出现在要写的那份正文里，
+            // 否则界面下次读又是 Auto，用户选的解码方式静默丢掉。
+            const model = seededModel();
+            const created = model.planCreateGroup('Air');
+            expect(model.planSetGroupSubscription(created.id, 'https://example.test/a',
+                SubscriptionType.Base64).ok).assertTrue();
+            expect(model.getGroup(created.id)?.subscription.type).assertEqual(SubscriptionType.Base64);
+
+            // 先把"上次更新时间"弄成一个事实：订阅组的导入会推进它。
+            model.planImport(created.id, [entryOf('n1', 'vmess', 'h1.example', 1)],
+                emptyContents(), FIXED_IMPORT_AT);
+            expect(model.getGroup(created.id)?.subscription.updatedAt).assertEqual(FIXED_IMPORT_AT);
+
+            // 只改类型：地址没变，updatedAt 必须保留；但类型真的变了，写计划必须照常产生。
+            const plan = model.planSetGroupSubscription(created.id, 'https://example.test/a',
+                SubscriptionType.Plain);
+            expect(plan.ok).assertTrue();
+            expect(writePaths(plan.changes)).assertEqual(`${CONNECTIONS_INDEX_FILE},${GROUPS_FILE}`);
+            const changed = model.getGroup(created.id);
+            expect(changed?.subscription.type).assertEqual(SubscriptionType.Plain);
+            expect(changed?.subscription.updatedAt).assertEqual(FIXED_IMPORT_AT);
+            const groupsText = writeWith(plan.changes, GROUPS_FILE);
+            expect(groupsText !== undefined && groupsText.includes('"type": "plain"')).assertTrue();
+
+            // 空地址 = 取消订阅：整个槽清掉，type 也跟着归默认 Auto。
+            expect(model.planSetGroupSubscription(created.id, '   ').ok).assertTrue();
+            expect(model.getGroup(created.id)?.subscription.type).assertEqual(SubscriptionType.Auto);
+        });
+
+        it('reads_the_subscription_type_from_disk_and_falls_back_to_auto', TestType.FUNCTION, (): void => {
+            // 与 settings.json 那支的枚举读法同一个 philosophy：认不出的枚举退回默认，
+            // 而不是让整份订阅读不出来。三种形状各给一份：认得的、认不出的、缺键的。
+            const model = new ConfigModel(makeIdSequence());
+            model.ingestRecords(groupsTextOf('[{"id":"default","name":"Default","connections":[],'
+                + '"subscription":{"address":"https://example.test/a","updatedAt":12,"type":"base64"}},'
+                + '{"id":"weird","name":"Weird","connections":[],'
+                + '"subscription":{"address":"https://example.test/b","updatedAt":12,"type":"quantum"}},'
+                + '{"id":"legacy","name":"Legacy","connections":[],'
+                + '"subscription":{"address":"https://example.test/c","updatedAt":12}}]'), undefined, undefined);
+
+            const known = model.getGroup(DEFAULT_GROUP_ID);
+            expect(known?.subscription.type).assertEqual(SubscriptionType.Base64);
+            // 认不出的串（人手改的）与缺键（老配置没这个字段）都是 Auto
+            expect(model.getGroup('weird')?.subscription.type).assertEqual(SubscriptionType.Auto);
+            expect(model.getGroup('legacy')?.subscription.type).assertEqual(SubscriptionType.Auto);
+            // 读回来的坏 type 不许被写回磁盘原样保留：归一化之后的渲染只写枚举认得的那三个值
+            const rendered = model.renderGroupsRecord().content;
+            expect(rendered.includes('"type": "quantum"')).assertFalse();
+            expect(rendered.includes('"type": "base64"')).assertTrue();
         });
 
         it('removing_a_group_deletes_only_the_connections_it_last_owns', TestType.FUNCTION, (): void => {
