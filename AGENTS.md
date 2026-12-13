@@ -135,7 +135,7 @@ device list` 回 `No active devices.` 不等于这台机器没有设备**——�
 或 VPN 扩展维持而没有窗口），判应用用 `hdc -t <serial> shell "ps -ef | grep me.moody"`——里面有 `me.moody.hv2ray:vpn` 就是
 `VpnAbility` 被拉起了，但**那只证明扩展进程在**，不等于"内核正常"（§7.6 那三条仍未验）。
 
-推荐通道 `tools/devshell.py`（自建代理，只听 127.0.0.1，只用 python3 标准库；这两个脚本**未跟踪**，见 §3）：服务端起在带 `7111(hdc)` 的那个上下文里，起错地方它自己退（rc=3）：
+推荐通道 `tools/devshell.py`（自建代理，只听 127.0.0.1，只用 python3 标准库；**tracked**，新克隆就有）：服务端起在带 `7111(hdc)` 的那个上下文里，起错地方它自己退（rc=3）：
 
 ```sh
 python3 tools/devshell.py serve --bg     # 服务端：粘进 DevEco Studio 自带终端跑；去掉 --bg 就是前台（打印自检三行）
@@ -153,12 +153,6 @@ python3 tools/devshell.py stop-server           # 停代理走这条（`shutdown
 规矩：服务端 `Popen(shell=False)`，**主机侧不展开管道/重定向**——要管道就交给设备侧（`shell "a | b"`）或 `run <argv…>`；退出码
 原样透传（`run false` → rc=1），远端超时本地退 124；`--timeout` 与 `timeout_ms` **单位都是毫秒**；共享参数 `--host --port
 --token --serial --no-target --timeout`（serial 走 `--serial` / `HOS_DEVICE`，默认 `127.0.0.1:42507`）。
-
-兜底通道 `tools/ocsh.py`：借现成的 `opencode serve`（`http://127.0.0.1:4096`）的 `/api/shell`，不用自己起进程，但要吃它的
-HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window-list screenshot call`（`shell` 是**主机的** shell，
-设备路径要用 `hdc` 包一层）；配置只从环境或 gitignored 的 `.bitfun/oc.env` 读（`OPENCODE_BASE_URL` / `OPENCODE_USER`（**必须
-是 `opencode`**，否则 401）/ `OPENCODE_SERVER_PASSWORD` / `HOS_DEVICE`），脚本里没有真实密码。那台 serve 的坑：真实 API 只挂在
-`/api/**`，别的路径被 SPA 连 200 一起吞成 `text/html`；`timeout` 单位是毫秒；输出走 `GET /api/shell/{id}/output`，`truncated` 按 `cursor` 续取；`status:"exited"` 有时不回报退出码——拿不到就按失败回报。
 
 ## 3. 目录地图
 
@@ -186,7 +180,7 @@ HTTP 形状与凭据；子命令 `info device-list id shell hdc start log window
 | `entry/src/main/ets/vpn/` | `VpnAbility.ets`：`VpnExtensionAbility`，建 TUN、把 `TUN_FD_PLACEHOLDER` 替换成 `fd:<n>`、`ensureGeoAssets()`（§0.5，起内核之前；**不是冗余调用**，系统设置里直接开 VPN 不经过 EntryAbility）、起停内核、发内核事件；自己 import `libnative.so` 注册 stats 回调（§0.2 ⑥），并用 `parseLaunchPayload()` 挡空配置。`VCoreManager.ets`：`libnative.so` 的 ArkTS 包装——**是它 import native，所以这一层用例进不去**；失败路径是 `catch` → `splitKernelFault(e.message)` → 广播 `KernelEventType.Crashed` → 回 `false`。`KernelFault.ets`：内核错误串按 `>` 拆段、去空白、丢空段，保证广播出去的一定是 `string[]`；它不 import 系统 API 与 native，所以这段判定有 `RuntimeSupport.test.ets` 兜 |
 | `entry/src/ohosTest/ets/testrunner/OpenHarmonyTestRunner.ts` | 设备侧跑用例的 runner（`@ohos.application.testRunner` 实现）：注册 AbilityMonitor，再用 `executeShellCommand('aa start -b <bundle> -a TestAbility -m <module>')` 起 TestAbility。**它是 `.ts` 且不要改名**，理由见 §5 |
 | `entry/src/main/ets/utils/` | `Common.ets`：`KernelEventType`、`KernelEvent`（`message: string[]`，就是 `splitKernelFault` 出来的那份）、`Stat`（native stats payload 的第二份定义，§0.2 ⑥）、`Constants`（两个进程内事件名）、`Utils.isUnsignedDecimal`（有调用点：Home 与 Settings 的端口/数值校验）、`Utils.base64Decode`（**没有调用点**，真正在用的是 sharelink 的 `ArkTsBase64Codec`，别改一个当两个）——带 `@kit.ArkTS`，所以不进纯层。`Logging.ets`：`Logger.Info/Warn/Error` + 组件级 TAG。`CommonEventUtils.ets`：进程内事件总线（内核状态、统计速率） |
-| `entry/src/main/cpp/`、`3rdparty/module_filter_list/`、`docs/`、`tools/`、`reference/` | 前者是 `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物，见 §0.1）、`types/libnative/`；后者是 vendored 本地 HAR 模块（**tracked**，27 个文件），不要顺手做全仓库风格改造。`docs/`、`tools/` 与 `reference/`（Qv2ray 源码，只当对照物读，本仓不构建它）**都未跟踪/gitignored**（`git status` 回 `?? docs/`、`?? tools/`，`reference/` 在根 `.gitignore` 里），新克隆没有——不要把里面的内容或那两个脚本当成共同前提；`tools/` 的用法在 §2 |
+| `entry/src/main/cpp/`、`3rdparty/module_filter_list/`、`tools/`、`docs/`、`reference/` | 前者是 `src/entry.cpp`（NAPI 注册）、`src/VCoreManager.cpp`、`include/`、`core/`（预编译产物，见 §0.1）、`types/libnative/`；`3rdparty/module_filter_list/` 是 vendored 本地 HAR 模块（**tracked**，27 个文件），不要顺手做全仓库风格改造；`tools/` 是本地辅助脚本（**tracked**，现在只有 `devshell.py`，用法在 §2）。`docs/` 与 `reference/`（Qv2ray 源码，只当对照物读，本仓不构建它）**都未跟踪/gitignored**（`git status` 回 `?? docs/`，`reference/` 在根 `.gitignore` 里），新克隆没有——不要把里面的内容当成共同前提 |
 | `tests/` | **真机 / UI 层的手工测试用例**（tracked，结构化 Markdown，规矩见其 `README.md`）：ohosTest 覆盖不到的那一层——`pages/` 的界面行为、Navigation 主从导航、真机落盘的可见性与布局锚点。每个新增功能都要有测试用例支撑（§5 最后一条），UI 那半就落在这里；每条用例带编号、步骤、预期、**自动化状态**（指向钉住它背后判定的 ohosTest 用例名）与**最近执行**记录 |
 
 ## 4. 关键流程（改之前先顺着走一遍）
@@ -396,7 +390,7 @@ settings.json 有三个写入者（`saveWireGuardSettings` / `saveStartupSetting
 ## 8. 已知可疑点（照实说明，不要顺手"规范化"）
 
 - "启动行为"那一支（settings.json 两段、`AutoConnectPolicy` 那些）与**组编辑器**这一支（配置 tab 重写为组编辑器、
-  首页组编辑能力移除、订阅槽加 `SubscriptionType`）都**已经提交**；工作区只剩未跟踪的 `docs/` 与 `tools/`（§3 末行）
+  首页组编辑能力移除、订阅槽加 `SubscriptionType`）都**已经提交**；工作区只剩未跟踪的 `docs/`（§3 末行）
   与 gitignored 的 `build-profile.json5` / `reference/`。本文按这两支落地之后的形状写，但这张表叫"已知可疑点"、
   不叫"最新事实"——改这块之前仍要照 §7 重新核对一遍，别只信这里。这一条本身就**已经过期过两次**
   （连接索引加 `tags` 的 `661e6c6` 一次、启动行为那一支一次），第三次预期是下一次动配置模型的时候。
