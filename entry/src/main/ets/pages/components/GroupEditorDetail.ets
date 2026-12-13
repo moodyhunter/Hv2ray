@@ -117,6 +117,8 @@ export struct GroupEditorDetailForm {
     @Require @Param draft: GroupEditorDraft;
     /** 保存或更新订阅进行中：禁掉保存与更新订阅按钮，免得连点并发两次写盘（宿主侧另有防重入旗）。 */
     @Param busy: boolean = false;
+    /** 双栏模式下详情与组列表并排显示，返回键不该把详情弹掉（与 HomeDetail 同一条判定）。 */
+    @Param isSplitMode: boolean = false;
     @Event onSave: () => void = (): void => {
     };
     @Event onDelete: (groupId: string) => void = (_groupId: string): void => {
@@ -215,133 +217,144 @@ export struct GroupEditorDetailForm {
     }
 
     build() {
-        Column({ space: 12 }) {
-            Scroll() {
-                Column({ space: 12 }) {
-                    // 标题展示"正在编辑的是哪一个组"，尤其是列表里名字相近的组。
-                    // 编辑模式绑打开时的快照（originalGroupName）而不是可编辑的 groupName。
-                    Text(this.draft.createNew
-                        ? $r('app.string.btn_new_group')
-                        : $r('app.string.sheet_group_edit_title'))
-                        .fontSize(14)
-                        .fontWeight(FontWeight.Medium)
-                        .fontColor($r('sys.color.font_secondary'))
-                        .width('100%')
-                    if (!this.draft.createNew) {
-                        Text(this.draft.originalGroupName)
-                            .fontSize(16)
-                            .fontWeight(FontWeight.Bold)
-                            .maxLines(1)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
-                            .width('100%')
-                    }
-
-                    HomeEditField({
-                        fieldLabel: $r('app.string.field_group_name'),
-                        fieldValue: this.draft.groupName,
-                        // 忙时连输入一起禁掉：删除与保存会交错改同一份表单，
-                        // 在途那次成功后刷新的"已存值"会盖掉用户在途中敲的字。
-                        fieldEnabled: !this.busy,
-                        onFieldValue: (value: string): void => {
-                            this.draft.groupName = value;
-                        },
-                    })
-
-                    Column({ space: 4 }) {
-                        Text($r('app.string.group_type'))
-                            .fontSize(13)
+        // 根节点必须是 NavDestination：这个组件是 Navigation 的 navDestination，
+        // 裸容器当根时系统报 "can't find name in config file" → load page failed，
+        // 右栏整栏渲染不出来（真机实测；与 HomeDetail.ets 的 build 同一做法）。
+        NavDestination() {
+            Column({ space: 12 }) {
+                Scroll() {
+                    Column({ space: 12 }) {
+                        // 标题展示"正在编辑的是哪一个组"，尤其是列表里名字相近的组。
+                        // 编辑模式绑打开时的快照（originalGroupName）而不是可编辑的 groupName。
+                        Text(this.draft.createNew
+                            ? $r('app.string.btn_new_group')
+                            : $r('app.string.sheet_group_edit_title'))
+                            .fontSize(14)
+                            .fontWeight(FontWeight.Medium)
                             .fontColor($r('sys.color.font_secondary'))
-                        Select(this.groupTypeOptions())
-                            .value(this.groupTypeLabel())
-                            .enabled(!this.busy)
                             .width('100%')
-                            .onSelect((index: number, value: string): void => {
-                                this.onGroupTypePicked(index);
-                            })
-                    }
-                    .alignItems(HorizontalAlign.Start)
-                    .width('100%')
+                        if (!this.draft.createNew) {
+                            Text(this.draft.originalGroupName)
+                                .fontSize(16)
+                                .fontWeight(FontWeight.Bold)
+                                .maxLines(1)
+                                .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                .width('100%')
+                        }
 
-                    if (this.draft.isSubscriptionGroup) {
+                        HomeEditField({
+                            fieldLabel: $r('app.string.field_group_name'),
+                            fieldValue: this.draft.groupName,
+                            // 忙时连输入一起禁掉：删除与保存会交错改同一份表单，
+                            // 在途那次成功后刷新的"已存值"会盖掉用户在途中敲的字。
+                            fieldEnabled: !this.busy,
+                            onFieldValue: (value: string): void => {
+                                this.draft.groupName = value;
+                            },
+                        })
+
                         Column({ space: 4 }) {
-                            Text($r('app.string.sub_type'))
+                            Text($r('app.string.group_type'))
                                 .fontSize(13)
                                 .fontColor($r('sys.color.font_secondary'))
-                            Select(this.subscriptionTypeOptions())
-                                .value(this.subscriptionTypeLabel())
+                            Select(this.groupTypeOptions())
+                                .value(this.groupTypeLabel())
                                 .enabled(!this.busy)
                                 .width('100%')
                                 .onSelect((index: number, value: string): void => {
-                                    this.onSubscriptionTypePicked(index);
+                                    this.onGroupTypePicked(index);
                                 })
                         }
                         .alignItems(HorizontalAlign.Start)
                         .width('100%')
 
-                        HomeEditField({
-                            fieldLabel: $r('app.string.field_subscription_address'),
-                            fieldValue: this.draft.addressText,
-                            fieldPlaceholder: $r('app.string.sub_address_hint'),
-                            fieldEnabled: !this.busy,
-                            onFieldValue: (value: string): void => {
-                                this.draft.addressText = value;
-                            },
-                        })
+                        if (this.draft.isSubscriptionGroup) {
+                            Column({ space: 4 }) {
+                                Text($r('app.string.sub_type'))
+                                    .fontSize(13)
+                                    .fontColor($r('sys.color.font_secondary'))
+                                Select(this.subscriptionTypeOptions())
+                                    .value(this.subscriptionTypeLabel())
+                                    .enabled(!this.busy)
+                                    .width('100%')
+                                    .onSelect((index: number, value: string): void => {
+                                        this.onSubscriptionTypePicked(index);
+                                    })
+                            }
+                            .alignItems(HorizontalAlign.Start)
+                            .width('100%')
 
-                        if (this.draft.hasSavedSubscription) {
-                            // "上次更新于 …"是只读行：拼好的整串（含前缀与"从未更新"文案）由宿主给出，
-                            // 表单不碰 formatEpochMs 也不选文案——判定与格式化都留在宿主。
-                            Text(this.draft.updatedText)
-                                .fontSize(11)
-                                .fontColor($r('sys.color.font_tertiary'))
-                                .maxLines(1)
-                                .textOverflow({ overflow: TextOverflow.Ellipsis })
-                                .width('100%')
+                            HomeEditField({
+                                fieldLabel: $r('app.string.field_subscription_address'),
+                                fieldValue: this.draft.addressText,
+                                fieldPlaceholder: $r('app.string.sub_address_hint'),
+                                fieldEnabled: !this.busy,
+                                onFieldValue: (value: string): void => {
+                                    this.draft.addressText = value;
+                                },
+                            })
 
-                            Button($r('app.string.btn_update_subscription'))
-                                .width('100%')
-                                .enabled(!this.busy)
-                                .onClick((): void => {
-                                    this.onUpdateSubscription();
-                                })
+                            if (this.draft.hasSavedSubscription) {
+                                // "上次更新于 …"是只读行：拼好的整串（含前缀与"从未更新"文案）由宿主给出，
+                                // 表单不碰 formatEpochMs 也不选文案——判定与格式化都留在宿主。
+                                Text(this.draft.updatedText)
+                                    .fontSize(11)
+                                    .fontColor($r('sys.color.font_tertiary'))
+                                    .maxLines(1)
+                                    .textOverflow({ overflow: TextOverflow.Ellipsis })
+                                    .width('100%')
+
+                                Button($r('app.string.btn_update_subscription'))
+                                    .width('100%')
+                                    .enabled(!this.busy)
+                                    .onClick((): void => {
+                                        this.onUpdateSubscription();
+                                    })
+                            }
+                        }
+
+                        if (this.draft.messages.length > 0) {
+                            this.messageList();
                         }
                     }
+                    .width('100%')
+                }
+                .layoutWeight(1)
+                .width('100%')
 
-                    if (this.draft.messages.length > 0) {
-                        this.messageList();
+                Row({ space: 8 }) {
+                    // 保存是主动作走 EMPHASIZED；删除是破坏性动作，普通样式即可（与 Settings 同一档做法）。
+                    Button($r('app.string.btn_save'))
+                        .layoutWeight(1)
+                        .buttonStyle(ButtonStyleMode.EMPHASIZED)
+                        .enabled(!this.busy)
+                        .onClick((): void => {
+                            this.onSave();
+                        })
+
+                    // 删除只在"编辑既有组"时出现：新建没有可删的东西；内置组不给删——
+                    // 与 planRemoveGroup 的兜底同一规则（删了 seedDefaultGroups 会补回来）。
+                    // 忙时也禁掉：删除与保存各自走一次写盘，交错时"删掉正在保存的组"没有好结局。
+                    if (!this.draft.createNew && !this.draft.seeded) {
+                        Button($r('app.string.btn_delete'))
+                            .layoutWeight(1)
+                            .enabled(!this.busy)
+                            .onClick((): void => {
+                                this.onDelete(this.draft.groupId);
+                            })
                     }
                 }
                 .width('100%')
             }
-            .layoutWeight(1)
             .width('100%')
-
-            Row({ space: 8 }) {
-                // 保存是主动作走 EMPHASIZED；删除是破坏性动作，普通样式即可（与 Settings 同一档做法）。
-                Button($r('app.string.btn_save'))
-                    .layoutWeight(1)
-                    .buttonStyle(ButtonStyleMode.EMPHASIZED)
-                    .enabled(!this.busy)
-                    .onClick((): void => {
-                        this.onSave();
-                    })
-
-                // 删除只在"编辑既有组"时出现：新建没有可删的东西；内置组不给删——
-                // 与 planRemoveGroup 的兜底同一规则（删了 seedDefaultGroups 会补回来）。
-                // 忙时也禁掉：删除与保存各自走一次写盘，交错时"删掉正在保存的组"没有好结局。
-                if (!this.draft.createNew && !this.draft.seeded) {
-                    Button($r('app.string.btn_delete'))
-                        .layoutWeight(1)
-                        .enabled(!this.busy)
-                        .onClick((): void => {
-                            this.onDelete(this.draft.groupId);
-                        })
-                }
-            }
-            .width('100%')
+            .height('100%')
+            .padding(16)
         }
-        .width('100%')
-        .height('100%')
-        .padding(16)
+        .title($r('app.string.cfg_editor_title'))
+        .onBackPressed((): boolean => {
+            // 双栏下导航栏本来就在旁边，弹出详情只会让内容区留白，直接消费返回事件
+            // （与 HomeDetail 的同一条判定）。
+            return this.isSplitMode;
+        })
     }
 }

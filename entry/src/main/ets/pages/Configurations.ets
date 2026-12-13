@@ -497,20 +497,30 @@ export struct Configurations {
             if ((param as GroupDetailParam).groupIdValue.length === 0
                 && !(param as GroupDetailParam).createNew) {
                 // 空选中占位：单栏下从详情页返回、或双栏下没有任何选中时看到的就是它。
-                Column() {
-                    Text($r('app.string.none_selected'))
-                        .fontSize(14)
-                        .fontColor($r('sys.color.font_tertiary'))
+                // 根节点同样必须是 NavDestination（裸 Column 会 load page failed，右栏渲染不出来；
+                // 它的第一次 push 与表单走的是同一条 navDestination 通道）。
+                NavDestination() {
+                    Column() {
+                        Text($r('app.string.none_selected'))
+                            .fontSize(14)
+                            .fontColor($r('sys.color.font_tertiary'))
+                    }
+                    .justifyContent(FlexAlign.Center)
+                    .alignItems(HorizontalAlign.Center)
+                    .width('100%')
+                    .height('100%')
                 }
-                .justifyContent(FlexAlign.Center)
-                .alignItems(HorizontalAlign.Center)
-                .width('100%')
-                .height('100%')
+                .title($r('app.string.cfg_editor_title'))
+                .onBackPressed((): boolean => {
+                    // 双栏下消费返回事件，与 GroupEditorDetailForm / HomeDetail 同一条判定。
+                    return this.navMode === NavigationMode.Split;
+                })
             } else {
                 GroupEditorDetailForm({
                     draft: this.draft,
                     // 保存与更新订阅互斥地禁按钮：两者各自写盘，busy 取两者的或。
                     busy: this.groupSaving || this.groupSubBusy,
+                    isSplitMode: this.navMode === NavigationMode.Split,
                     onSave: (): void => {
                         this.saveGroupEditor();
                     },
